@@ -26,10 +26,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Cache npm dependencies
         uses: actions/cache@v4
@@ -45,16 +45,61 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure Android SDK (API 35)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "Error: Preinstalled Android SDK directory not found at $SDK_ROOT"
+            exit 1
+          fi
+
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)
+          fi
+
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "Error: sdkmanager binary not found under $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+          echo "Using sdkmanager: $SDKMANAGER"
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+      - name: Set up Gradle caching
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Install Node dependencies
+        shell: bash
         run: |
           if [ -f package-lock.json ]; then
             npm ci --no-audit --no-fund || npm install --no-audit --no-fund --legacy-peer-deps
           else
-            npm install --no-audit --no-fund --legacy-peer-deps
+            npm install --no-audit --no-fund || npm install --no-audit --no-fund --legacy-peer-deps
           fi
+
+      - name: Type-check & lint web application
+        run: npm run lint
 
       - name: Build production web bundle
         env:
@@ -62,12 +107,15 @@ jobs:
         run: npm run build
 
       - name: Prepare & Sync Capacitor Android project
+        shell: bash
         run: |
           if [ ! -d android ]; then
             npx cap add android
           fi
           npx cap sync android
+          sed -i 's/\r$//' android/gradlew
           chmod +x android/gradlew
+          echo "sdk.dir=${ANDROID_HOME}" > android/local.properties
 
       - name: Determine release version & signing mode
         id: meta
@@ -91,36 +139,43 @@ jobs:
       - name: Build signed Release APK (when keystore secrets are configured)
         if: steps.meta.outputs.signed_release == 'true'
         working-directory: android
+        shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > app/release.keystore
-          ./gradlew assembleRelease \
+          set -euo pipefail
+          trap 'rm -f app/release.keystore' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > app/release.keystore
+          ./gradlew assembleRelease --no-daemon --stacktrace \
             -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
             -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
             -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
             -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
-          rm -f app/release.keystore
 
       - name: Build installable Debug APK (zero-secret default)
         if: steps.meta.outputs.signed_release != 'true'
         working-directory: android
-        run: ./gradlew assembleDebug
+        shell: bash
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Package APK & SHA-256 checksum
         id: pkg
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p release-artifacts
           TAG="${{ steps.meta.outputs.tag }}"
           if [[ "${{ steps.meta.outputs.signed_release }}" == "true" ]]; then
-            SRC_APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+            SRC_APK=$(find android/app/build/outputs/apk/release -name "*.apk" ! -name "*-unsigned.apk" | head -n 1 || true)
+            if [[ -z "$SRC_APK" ]]; then
+              SRC_APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1 || true)
+            fi
             OUT_NAME="AI-Manager-${TAG}-release.apk"
           else
-            SRC_APK=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+            SRC_APK=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1 || true)
             OUT_NAME="AI-Manager-${TAG}.apk"
           fi
           if [[ -z "$SRC_APK" || ! -f "$SRC_APK" ]]; then
@@ -145,6 +200,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: AI Manager ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           make_latest: true
