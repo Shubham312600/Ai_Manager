@@ -6,6 +6,8 @@ import {
   getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
+  sendEmailVerification,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
@@ -84,6 +86,7 @@ export function formatFirebaseAuthError(error: unknown): string {
 }
 
 const app = initializeApp(firebaseConfig);
+export const FIREBASE_PROJECT_ID = firebaseConfig.projectId || '';
 const configuredDbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
 export const db = configuredDbId ? getFirestore(app, configuredDbId) : getFirestore(app);
 export const auth = getAuth(app);
@@ -225,8 +228,17 @@ export async function signInWithEmailAccount(email: string, password: string): P
 export async function registerWithEmailAccount(email: string, password: string): Promise<User> {
   try {
     const result = await createUserWithEmailAndPassword(auth, email.trim(), password);
+    void sendEmailVerification(result.user).catch(() => {});
     await syncUserProfile(result.user, 'gemini-3.5-flash-lite', true).catch(() => {});
     return result.user;
+  } catch (err) {
+    throw new Error(formatFirebaseAuthError(err));
+  }
+}
+
+export async function sendPasswordReset(email: string): Promise<void> {
+  try {
+    await sendPasswordResetEmail(auth, email.trim());
   } catch (err) {
     throw new Error(formatFirebaseAuthError(err));
   }

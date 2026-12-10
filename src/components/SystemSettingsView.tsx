@@ -23,7 +23,7 @@ import {
 } from 'lucide-react';
 import type { GeminiModelStatus, PluginManifest } from '../types/workstation';
 import { api, getApiBaseUrl, setApiBaseUrl } from '../services/api';
-import { isNativeCapacitorApp } from '../services/firebaseClient';
+import { FIREBASE_PROJECT_ID, isNativeCapacitorApp, sendPasswordReset } from '../services/firebaseClient';
 import type { ThemePreference } from '../utils/theme';
 
 interface SystemSettingsViewProps {
@@ -138,6 +138,7 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   const [authTab, setAuthTab] = useState<'signin' | 'register'>('signin');
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
+  const [showEmailProviderGuide, setShowEmailProviderGuide] = useState(false);
   const [backendUrlInput, setBackendUrlInput] = useState(() => getApiBaseUrl());
 
   const checkModelStatus = useCallback(
@@ -237,6 +238,7 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       return;
     }
     setAuthBusy(true);
+    setShowEmailProviderGuide(false);
     try {
       if (authTab === 'signin') {
         await onSignInEmail(emailInput, passwordInput);
@@ -244,8 +246,31 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
         await onRegisterEmail(emailInput, passwordInput);
       }
       setPasswordInput('');
-    } catch {
-      // Error toast is already surfaced by parent callback
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.toLowerCase().includes('not enabled in firebase console')) {
+        setShowEmailProviderGuide(true);
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handlePasswordReset = async () => {
+    if (!emailInput.trim()) {
+      onNotify('Enter your email address first to receive a password reset link.', 'error');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      await sendPasswordReset(emailInput);
+      onNotify(`Password reset email sent to ${emailInput.trim()}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to send password reset email.';
+      if (msg.toLowerCase().includes('not enabled in firebase console')) {
+        setShowEmailProviderGuide(true);
+      }
+      onNotify(msg, 'error');
     } finally {
       setAuthBusy(false);
     }
@@ -641,7 +666,19 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
                   />
                 </div>
 
-                <div className="flex items-center justify-end">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {authTab === 'signin' ? (
+                    <button
+                      type="button"
+                      disabled={authBusy}
+                      onClick={() => void handlePasswordReset()}
+                      className="text-xs text-cyan-400 hover:text-cyan-300 underline-offset-2 hover:underline disabled:opacity-50"
+                    >
+                      Forgot password?
+                    </button>
+                  ) : (
+                    <span className="text-[11px] text-slate-400">New here? Create an account for this APK.</span>
+                  )}
                   <button
                     type="submit"
                     disabled={authBusy}
@@ -651,6 +688,23 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
                     {authBusy ? 'Please wait...' : authTab === 'signin' ? 'Sign In with Email' : 'Create Account'}
                   </button>
                 </div>
+
+                {showEmailProviderGuide && (
+                  <div className="bg-amber-500/10 border border-amber-500/40 rounded-md p-3 text-xs text-amber-200 space-y-1.5">
+                    <div className="font-semibold text-amber-100">One-time Firebase Console step required for Email sign-in:</div>
+                    <ol className="list-decimal list-inside space-y-1 text-[11px] text-amber-200/90">
+                      <li>
+                        Open <span className="font-mono break-all">console.firebase.google.com/project/{FIREBASE_PROJECT_ID || 'your-project'}/authentication/providers</span>
+                      </li>
+                      <li>
+                        Tap <strong>Add new provider → Email/Password</strong>, toggle <strong>Enable</strong> ON, and tap <strong>Save</strong>.
+                      </li>
+                      <li>
+                        Return here and tap <strong>Create Account</strong> first (if you haven&apos;t registered an Email/Password login yet), then <strong>Sign In with Email</strong>.
+                      </li>
+                    </ol>
+                  </div>
+                )}
               </form>
             </>
           )}
@@ -664,11 +718,33 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
           <div>
             <h3 className="text-sm font-semibold text-slate-100">Google Workspace (Drive, Picker &amp; Gmail)</h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              Connect Google Drive, Google Picker, and Gmail using client-side OAuth. Access tokens stay strictly in memory and are cleared on sign-out.
+              {isNativeApp
+                ? 'Google blocks Workspace OAuth popups inside embedded Android WebViews. Open your hosted AI Manager web URL in Chrome to connect Google Drive, Picker, and Gmail.'
+                : 'Connect Google Drive, Google Picker, and Gmail using client-side OAuth. Access tokens stay strictly in memory and are cleared on sign-out.'}
             </p>
           </div>
         </div>
-        {driveConnected ? (
+        {isNativeApp ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-mono text-amber-300 border border-amber-500/40 bg-amber-500/10 rounded px-2.5 py-1">
+              Web Browser Only
+            </span>
+            {backendUrlInput && (
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(backendUrlInput).then(
+                    () => onNotify('Copied web app URL — paste in Chrome to connect Google Drive & Gmail.'),
+                    () => onNotify(`Open ${backendUrlInput} in Chrome to connect Google Workspace.`),
+                  );
+                }}
+                className="px-3 py-1.5 rounded border border-slate-700 bg-slate-950 text-xs text-slate-200 hover:bg-slate-800"
+              >
+                Copy Web URL
+              </button>
+            )}
+          </div>
+        ) : driveConnected ? (
           <div className="flex items-center gap-3">
             <span className="text-xs font-mono text-emerald-400">Connected</span>
             <button

@@ -10,10 +10,6 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
-    }
-
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
@@ -85,51 +81,46 @@ service cloud.firestore {
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
       allow list: if false;
-      allow create: if isVerifiedUser()
-        && isOwner(userId)
+      allow create: if isOwner(userId)
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser()
-        && isOwner(userId)
+      allow update: if isOwner(userId)
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().ownerId == existing().ownerId
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'activeModel', 'dualPaneDefault', 'updatedAt']);
-      allow delete: if isVerifiedUser() && isOwner(userId) && isValidId(userId);
+      allow delete: if isOwner(userId) && isValidId(userId);
 
       match /bookmarks/{bookmarkId} {
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(bookmarkId) && existing().ownerId == request.auth.uid;
         allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
-        allow create: if isVerifiedUser()
-          && isOwner(userId)
+        allow create: if isOwner(userId)
           && isValidId(userId)
           && isValidId(bookmarkId)
           && isValidBookmark(incoming(), userId)
           && incoming().createdAt == request.time;
-        allow update: if isVerifiedUser()
-          && isOwner(userId)
+        allow update: if isOwner(userId)
           && isValidId(userId)
           && isValidId(bookmarkId)
           && isValidBookmark(incoming(), userId)
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'path', 'kind']);
-        allow delete: if isVerifiedUser() && isOwner(userId) && isValidId(userId) && isValidId(bookmarkId) && existing().ownerId == request.auth.uid;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(bookmarkId) && existing().ownerId == request.auth.uid;
       }
 
       match /audits/{auditId} {
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(auditId) && existing().ownerId == request.auth.uid;
         allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
-        allow create: if isVerifiedUser()
-          && isOwner(userId)
+        allow create: if isOwner(userId)
           && isValidId(userId)
           && isValidId(auditId)
           && isValidAuditRecord(incoming(), userId)
           && incoming().createdAt == request.time;
         allow update: if false;
-        allow delete: if isVerifiedUser() && isOwner(userId) && isValidId(userId) && isValidId(auditId) && existing().ownerId == request.auth.uid;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(auditId) && existing().ownerId == request.auth.uid;
       }
     }
   }
