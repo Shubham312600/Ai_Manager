@@ -88,9 +88,17 @@ jobs:
             "platforms;android-35" \
             "build-tools;35.0.0"
 
+          echo "$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_PATH"
+
           set +o pipefail
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
           set -o pipefail
+
+      - name: Cache persistent Android debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: ${{ runner.os }}-android-debug-keystore-v1
 
       - name: Set up Gradle caching
         uses: gradle/actions/setup-gradle@v4
@@ -207,6 +215,11 @@ jobs:
             exit 1
           fi
           cp "$SRC_APK" "release-artifacts/${OUT_NAME}"
+
+          echo "Verifying APK signing certificate and package integrity..."
+          apksigner verify --verbose --print-certs "release-artifacts/${OUT_NAME}"
+          zipalign -c 4 "release-artifacts/${OUT_NAME}" || true
+
           (cd release-artifacts && sha256sum "${OUT_NAME}" > SHA256SUMS.txt)
           SHA256_VAL=$(awk '{print $1}' release-artifacts/SHA256SUMS.txt)
           echo "apk_path=release-artifacts/${OUT_NAME}" >> "$GITHUB_OUTPUT"
@@ -258,6 +271,7 @@ jobs:
           - **SHA-256:** \`${APK_SHA256}\` (also attached in \`SHA256SUMS.txt\`)
           - **Connect to your backend server:** Open **Settings → Backend Server URL** inside the app to connect the Android APK to your deployed AI Manager server (optional; defaults to same-origin when opened in a browser).
           - **Theme support:** Switch between **Dark**, **Light**, and **System** themes anytime from the top bar or Settings.
+          - **Upgrading from an older build:** If Android reports *"App not installed as package appears to be invalid"*, uninstall the previous build once before installing this APK (older builds used an ephemeral debug key; new builds cache a consistent signing key).
           EOF
 
           TAG_PUSHED="false"
