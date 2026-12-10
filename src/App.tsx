@@ -32,7 +32,7 @@ import type {
   StorageBreakdown,
   UserBookmark,
 } from './types/workstation';
-import { api } from './services/api';
+import { api, isBackendUnavailableError } from './services/api';
 import {
   connectGoogleDrive,
   deleteCloudBookmark,
@@ -137,6 +137,7 @@ export default function App() {
     apiKeyConfigured: boolean;
   } | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(true);
+  const [backendOffline, setBackendOffline] = useState(false);
 
   const [activeProject, setActiveProject] = useState('projects/pulse-web-app');
   const [activeFile, setActiveFile] = useState<string | null>('projects/pulse-web-app/index.html');
@@ -176,8 +177,14 @@ export default function App() {
     try {
       const data = await api.getOverview();
       setOverview(data);
+      setBackendOffline(false);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to load workstation overview', 'error');
+      if (isBackendUnavailableError(err)) {
+        setBackendOffline(true);
+        setOverview(null);
+      } else {
+        notify(err instanceof Error ? err.message : 'Failed to load workstation overview', 'error');
+      }
     } finally {
       setLoadingOverview(false);
     }
@@ -385,9 +392,12 @@ export default function App() {
           onClick={() => navigate('home')}
           className="flex items-center gap-2.5 min-w-0 text-left"
         >
-          <div className="w-7 h-7 rounded bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center shrink-0">
-            <Code2 className="w-4 h-4 text-cyan-400" />
-          </div>
+          <img
+            src="/app-icon.png"
+            alt="AI Manager icon"
+            referrerPolicy="no-referrer"
+            className="w-8 h-8 rounded-lg object-contain shrink-0"
+          />
           {(!sidebarCollapsed || isMobileDrawer) && (
             <div className="min-w-0">
               <div className="text-sm font-semibold text-slate-100 tracking-tight truncate">AI Manager</div>
@@ -460,7 +470,7 @@ export default function App() {
         <div className="p-3 border-t border-slate-800/90 text-[11px] font-mono text-slate-500 flex items-center justify-between">
           <span className="truncate">{overview?.activeModel || 'gemini-3.5-flash-lite'}</span>
           <span className="text-slate-400 tabular-nums shrink-0">
-            {overview ? `${overview.stats.projectCount} proj` : '...'}
+            {overview?.stats ? `${overview.stats.projectCount ?? 0} proj` : backendOffline ? 'offline' : '...'}
           </span>
         </div>
       )}
@@ -554,10 +564,12 @@ export default function App() {
           {destination === 'home' && (
             <HomeDashboard
               loading={loadingOverview}
+              backendOffline={backendOffline}
               overview={overview}
               onNavigate={navigate}
               onOpenProject={handleOpenProject}
               onInspectApk={(apkPath) => handleOpenInApk(apkPath, 'workshop')}
+              onRetryBackend={() => void refreshOverview()}
             />
           )}
 
@@ -619,7 +631,7 @@ export default function App() {
             <BuildTerminalLabView
               mode={destination}
               activeProject={activeProject}
-              projects={overview?.stats.projects || []}
+              projects={overview?.stats?.projects || []}
               runtimes={overview?.runtimes || []}
               onSelectProject={setActiveProject}
               onOpenInCodeStudio={(p, m) => handleOpenInCodeStudio(p, m || 'editor')}

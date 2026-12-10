@@ -8,6 +8,8 @@ import {
   History,
   Package,
   Play,
+  RefreshCw,
+  Server,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
@@ -23,6 +25,7 @@ import { formatBytes } from '../services/api';
 
 interface HomeDashboardProps {
   loading: boolean;
+  backendOffline?: boolean;
   overview: {
     stats: {
       projectCount: number;
@@ -43,14 +46,17 @@ interface HomeDashboardProps {
   onNavigate: (dest: DestinationId) => void;
   onOpenProject: (projectPath: string) => void;
   onInspectApk: (apkPath: string) => void;
+  onRetryBackend?: () => void;
 }
 
 export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   loading,
+  backendOffline = false,
   overview,
   onNavigate,
   onOpenProject,
   onInspectApk,
+  onRetryBackend,
 }) => {
   if (loading && !overview) {
     return (
@@ -102,6 +108,45 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Standalone / Offline Backend Guidance (e.g., freshly installed Android APK) */}
+      {backendOffline && (
+        <section
+          role="region"
+          aria-label="Backend server connection required"
+          className="bg-amber-950/35 border border-amber-500/40 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <Server className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0">
+              <h2 className="text-sm font-semibold text-amber-100">Backend Server Not Connected</h2>
+              <p className="text-xs text-amber-200/80 leading-relaxed">
+                This app is running in standalone mode without a connected workstation server. Set your deployed backend URL in Settings to browse workspace files, inspect APKs, run scripts, and use the Gemini agent.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onNavigate('settings')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-400 text-slate-950 text-xs font-semibold hover:bg-amber-300 transition-colors whitespace-nowrap"
+            >
+              <Server className="w-3.5 h-3.5" />
+              Configure Server URL
+            </button>
+            {onRetryBackend && (
+              <button
+                type="button"
+                onClick={onRetryBackend}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-amber-500/40 bg-slate-950/60 text-xs font-medium text-amber-200 hover:bg-slate-900 transition-colors whitespace-nowrap"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Retry
+              </button>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* Primary KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -161,7 +206,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   No projects found yet. Create a folder under <span className="font-mono">projects/</span> in File Manager.
                 </div>
               ) : (
-                stats!.projects.map((proj) => (
+                (stats?.projects ?? []).map((proj) => (
                   <div
                     key={proj.path}
                     className="flex items-center justify-between px-5 py-3.5 hover:bg-elevated/60 transition-colors"
@@ -248,7 +293,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               </div>
             ) : (
               <div className="divide-y divide-slate-800/70">
-                {overview!.executionHistory.map((run) => (
+                {(overview?.executionHistory ?? []).map((run) => (
                   <div key={run.id} className="px-5 py-3 flex items-center justify-between gap-4 text-xs">
                     <div className="min-w-0">
                       <p className="font-mono text-slate-200 truncate">{run.command}</p>

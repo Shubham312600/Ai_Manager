@@ -51,18 +51,86 @@ export function resolveApiUrl(url: string): string {
   return base ? `${base}${url}` : url;
 }
 
-async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(resolveApiUrl(url), init);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+export class ApiBackendUnavailableError extends Error {
+  constructor(message = 'Backend server is not connected. Open Settings → Backend Server URL to connect your AI Manager server.') {
+    super(message);
+    this.name = 'ApiBackendUnavailableError';
   }
-  return data as T;
+}
+
+export function isBackendUnavailableError(err: unknown): boolean {
+  if (err instanceof ApiBackendUnavailableError) return true;
+  if (err instanceof TypeError) return true; // Network / CORS fetch failure
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /failed to fetch|networkerror|load failed|not connected|backend server/i.test(msg);
+}
+
+export function isValidOverviewPayload(data: unknown): boolean {
+  if (!data || typeof data !== 'object') return false;
+  const obj = data as Record<string, unknown>;
+  if (!obj.stats || typeof obj.stats !== 'object') return false;
+  const stats = obj.stats as Record<string, unknown>;
+  return typeof stats.projectCount === 'number' && Array.isArray(stats.projects);
+}
+
+export async function parseApiJsonResponse<T>(res: Response): Promise<T> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+
+  let parsed: unknown = undefined;
+  let parseFailed = false;
+  if (trimmed.length > 0) {
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      parseFailed = true;
+    }
+  }
+
+  const looksLikeHtml =
+    contentType.includes('text/html') ||
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<!DOCTYPE') ||
+    trimmed.startsWith('<html');
+
+  if (!res.ok) {
+    if (looksLikeHtml || res.status === 404 || res.status === 502 || res.status === 503) {
+      if (looksLikeHtml) {
+        throw new ApiBackendUnavailableError();
+      }
+    }
+    const errMsg =
+      parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
+        ? (parsed as { error: string }).error
+        : `Request failed (${res.status})`;
+    throw new Error(errMsg);
+  }
+
+  if (looksLikeHtml || parseFailed || trimmed.length === 0) {
+    throw new ApiBackendUnavailableError();
+  }
+
+  return parsed as T;
+}
+
+async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(resolveApiUrl(url), init);
+  } catch (err) {
+    throw new ApiBackendUnavailableError(
+      err instanceof Error && err.message
+        ? `Unable to reach backend server (${err.message}). Open Settings → Backend Server URL to connect.`
+        : undefined,
+    );
+  }
+  return parseApiJsonResponse<T>(res);
 }
 
 export const api = {
-  getOverview: () =>
-    apiJson<{
+  getOverview: async () => {
+    const data = await apiJson<{
       stats: {
         projectCount: number;
         projects: FileEntry[];
@@ -78,7 +146,12 @@ export const api = {
       executionHistory: ExecutionResult[];
       activeModel: string;
       apiKeyConfigured: boolean;
-    }>('/api/overview'),
+    }>('/api/overview');
+    if (!isValidOverviewPayload(data)) {
+      throw new ApiBackendUnavailableError();
+    }
+    return data;
+  },
 
   listFiles: (path = '', opts: { hidden?: boolean; sortBy?: string; sortDir?: string; filter?: string } = {}) => {
     const qs = new URLSearchParams({

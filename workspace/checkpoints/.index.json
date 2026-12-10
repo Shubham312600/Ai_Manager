@@ -1,5 +1,19 @@
 [
   {
+    "id": "cp_1796919543415_3e2d84",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T16:19:03.430Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
     "id": "cp_1796918473795_26ae5d",
     "label": "Unit Test Snapshot",
     "description": "Before edit",
