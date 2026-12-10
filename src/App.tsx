@@ -10,6 +10,7 @@ import {
   FolderOpen,
   History,
   Home,
+  Mail,
   Menu,
   Monitor,
   Moon,
@@ -34,13 +35,16 @@ import type {
 } from './types/workstation';
 import { api, isBackendUnavailableError } from './services/api';
 import {
+  completePendingRedirectSignIn,
   connectGoogleDrive,
   deleteCloudBookmark,
   disconnectGoogleDrive,
   fetchCloudBookmarks,
   getDriveAccessToken,
+  registerWithEmailAccount,
   saveCloudAuditSummary,
   saveCloudBookmark,
+  signInWithEmailAccount,
   signInWithGoogleAccount,
   signOutAccount,
   subscribeAuth,
@@ -54,6 +58,7 @@ import { ApkStudioView } from './components/ApkStudioView';
 import { AiAgentView } from './components/AiAgentView';
 import { BuildTerminalLabView } from './components/BuildTerminalLabView';
 import { ArchiveCloudView } from './components/ArchiveCloudView';
+import { GmailWorkspaceView } from './components/GmailWorkspaceView';
 import { SystemSettingsView } from './components/SystemSettingsView';
 import {
   applyTheme,
@@ -98,6 +103,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: 'Cloud & System',
     items: [
       { id: 'drive', label: 'Google Drive', icon: Cloud },
+      { id: 'gmail', label: 'Gmail', icon: Mail },
       { id: 'network', label: 'Network Storage', icon: Network },
       { id: 'plugins', label: 'Plugins', icon: Puzzle },
       { id: 'settings', label: 'Settings', icon: Settings },
@@ -193,6 +199,13 @@ export default function App() {
   useEffect(() => {
     void refreshOverview();
     void testFirestoreConnection().then(setFirestoreOnline);
+    void completePendingRedirectSignIn().then((res) => {
+      if (res?.user) {
+        setUser(res.user);
+        if (res.driveToken) setDriveToken(res.driveToken);
+        notify(`Signed in as ${res.user.email || res.user.displayName}`);
+      }
+    });
     const unsub = subscribeAuth((authUser) => {
       setUser(authUser);
       if (!authUser) {
@@ -326,19 +339,49 @@ export default function App() {
   const handleSignInGoogle = useCallback(async () => {
     try {
       const signedInUser = await signInWithGoogleAccount();
-      setUser(signedInUser);
-      notify(`Signed in as ${signedInUser.email || signedInUser.displayName}`);
+      if (signedInUser) {
+        setUser(signedInUser);
+        notify(`Signed in as ${signedInUser.email || signedInUser.displayName}`);
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Google Sign-In cancelled or failed', 'error');
     }
   }, [notify]);
+
+  const handleSignInEmail = useCallback(
+    async (email: string, password: string) => {
+      try {
+        const signedInUser = await signInWithEmailAccount(email, password);
+        setUser(signedInUser);
+        notify(`Signed in as ${signedInUser.email || signedInUser.displayName}`);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Email sign-in failed', 'error');
+        throw err;
+      }
+    },
+    [notify],
+  );
+
+  const handleRegisterEmail = useCallback(
+    async (email: string, password: string) => {
+      try {
+        const signedInUser = await registerWithEmailAccount(email, password);
+        setUser(signedInUser);
+        notify(`Account created for ${signedInUser.email || signedInUser.displayName}`);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Account creation failed', 'error');
+        throw err;
+      }
+    },
+    [notify],
+  );
 
   const handleSignOut = useCallback(async () => {
     try {
       await signOutAccount();
       setUser(null);
       setDriveToken(null);
-      notify('Signed out of Google Account');
+      notify('Signed out of account');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Sign-out failed', 'error');
     }
@@ -346,10 +389,12 @@ export default function App() {
 
   const handleConnectDrive = useCallback(async () => {
     try {
-      const { user: driveUser, accessToken } = await connectGoogleDrive();
-      setUser(driveUser);
-      setDriveToken(accessToken);
-      notify('Google Drive connected for this session');
+      const res = await connectGoogleDrive();
+      if (res) {
+        setUser(res.user);
+        setDriveToken(res.accessToken);
+        notify('Google Drive connected for this session');
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Google Drive authorization failed', 'error');
     }
@@ -478,7 +523,7 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen h-screen w-full bg-canvas text-slate-100 flex overflow-hidden">
+    <div className="min-h-dvh h-dvh w-full bg-canvas text-slate-100 flex overflow-hidden safe-area-shell">
       {/* Desktop Persistent Sidebar */}
       <aside className={`hidden lg:block shrink-0 ${sidebarCollapsed ? 'w-[60px]' : 'w-[248px]'}`}>
         {renderSidebarContent(false)}
@@ -620,6 +665,8 @@ export default function App() {
               initialPrompt={aiInitialPrompt}
               activeFile={activeFile}
               activeProject={activeProject}
+              backendOffline={backendOffline}
+              onOpenSettings={() => navigate('settings')}
               onPatchApplied={() => void refreshOverview()}
               onAuditCompleted={handleAuditCompleted}
               onModelChanged={handleModelChanged}
@@ -654,11 +701,21 @@ export default function App() {
             />
           )}
 
+          {destination === 'gmail' && (
+            <GmailWorkspaceView
+              workspaceAccessToken={driveToken}
+              onConnectWorkspace={handleConnectDrive}
+              onDisconnectWorkspace={handleDisconnectDrive}
+              onNotify={notify}
+            />
+          )}
+
           {(destination === 'plugins' || destination === 'settings') && (
             <SystemSettingsView
               mode={destination}
               user={user}
               firestoreOnline={firestoreOnline}
+              backendOffline={backendOffline}
               driveConnected={Boolean(driveToken)}
               activeModel={overview?.activeModel || 'gemini-3.5-flash-lite'}
               dualPaneDefault={dualPaneDefault}
@@ -671,6 +728,8 @@ export default function App() {
                 }
               }}
               onSignInGoogle={handleSignInGoogle}
+              onSignInEmail={handleSignInEmail}
+              onRegisterEmail={handleRegisterEmail}
               onSignOut={handleSignOut}
               onConnectDrive={handleConnectDrive}
               onDisconnectDrive={handleDisconnectDrive}

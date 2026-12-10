@@ -9,6 +9,7 @@ import type {
   FileProperties,
   GeminiModelStatus,
   ProjectAuditReport,
+  ProjectIndexMap,
   RecycleBinEntry,
   StagedPatch,
   StorageBreakdown,
@@ -368,10 +369,33 @@ export const api = {
     history: { role: 'user' | 'assistant'; content: string }[],
     activeContext: { activeFile?: string; activeProject?: string; activeApk?: string },
   ) =>
-    apiJson<{ reply: string; model: string; toolCalls: AgentToolCallLog[]; stagedPatchIds: string[] }>('/api/gemini/chat', {
+    apiJson<{
+      reply: string;
+      model: string;
+      toolCalls: AgentToolCallLog[];
+      stagedPatchIds: string[];
+      workflowStages?: string[];
+    }>('/api/gemini/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt, history, activeContext }),
+    }),
+  getProjectIndex: (projectPath = 'projects', refresh = false) =>
+    apiJson<{ index: ProjectIndexMap }>(
+      `/api/gemini/project-index?path=${encodeURIComponent(projectPath)}&refresh=${refresh}`,
+    ),
+  runAutoRepair: (filePath: string, errorContext?: string) =>
+    apiJson<{
+      execution: ExecutionResult;
+      reply: string;
+      model: string;
+      toolCalls: AgentToolCallLog[];
+      stagedPatchIds: string[];
+      workflowStages?: string[];
+    }>('/api/gemini/repair', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filePath, errorContext }),
     }),
   runProjectAudit: (targetPath: string) =>
     apiJson<{ report: ProjectAuditReport }>('/api/gemini/audit', {
@@ -393,9 +417,11 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
-  resolvePatch: (id: string, action: 'apply' | 'reject' | 'revert') =>
+  resolvePatch: (id: string, action: 'apply' | 'reject' | 'revert', force = false) =>
     apiJson<{ patch: StagedPatch; checkpointId?: string }>(`/api/patches/${encodeURIComponent(id)}/${action}`, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force }),
     }),
 };
 

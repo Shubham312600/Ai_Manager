@@ -1,5 +1,103 @@
 [
   {
+    "id": "cp_1796921833393_c6a666",
+    "label": "Before: Test patch",
+    "description": "Auto-checkpoint prior to applying patch patch_1796921833388_5ddfe5",
+    "createdAt": "2026-12-10T16:57:13.400Z",
+    "files": [
+      "MainActivity.kt",
+      "_conflict_test.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1628
+  },
+  {
+    "id": "cp_1796921832504_7597c0",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T16:57:12.529Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
+    "id": "cp_1796921706760_5471e0",
+    "label": "Before: Test patch",
+    "description": "Auto-checkpoint prior to applying patch patch_1796921706757_b0f5c1",
+    "createdAt": "2026-12-10T16:55:06.766Z",
+    "files": [
+      "MainActivity.kt",
+      "_conflict_test.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1628
+  },
+  {
+    "id": "cp_1796921706077_10e4e5",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T16:55:06.091Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
+    "id": "cp_1796921319840_a98ae1",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T16:48:39.856Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
+    "id": "cp_1796921192868_174e7c",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T16:46:32.916Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
+    "id": "cp_1796920425615_95629b",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T16:33:45.628Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
     "id": "cp_1796919543415_3e2d84",
     "label": "Unit Test Snapshot",
     "description": "Before edit",

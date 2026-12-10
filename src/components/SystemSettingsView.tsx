@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  AlertTriangle,
   CheckCircle2,
   Cloud,
   Cpu,
+  KeyRound,
   Lock,
   LogOut,
+  Mail,
   Monitor,
   Moon,
   Plus,
@@ -20,12 +23,14 @@ import {
 } from 'lucide-react';
 import type { GeminiModelStatus, PluginManifest } from '../types/workstation';
 import { api, getApiBaseUrl, setApiBaseUrl } from '../services/api';
+import { isNativeCapacitorApp } from '../services/firebaseClient';
 import type { ThemePreference } from '../utils/theme';
 
 interface SystemSettingsViewProps {
   mode: 'plugins' | 'settings';
   user: User | null;
   firestoreOnline: boolean;
+  backendOffline: boolean;
   driveConnected: boolean;
   activeModel: string;
   dualPaneDefault: boolean;
@@ -33,6 +38,8 @@ interface SystemSettingsViewProps {
   onChangeTheme: (next: ThemePreference) => void;
   onToggleDualPaneDefault: (next: boolean) => void;
   onSignInGoogle: () => Promise<void>;
+  onSignInEmail: (email: string, password: string) => Promise<void>;
+  onRegisterEmail: (email: string, password: string) => Promise<void>;
   onSignOut: () => Promise<void>;
   onConnectDrive: () => Promise<void>;
   onDisconnectDrive: () => void;
@@ -93,7 +100,7 @@ const DEFAULT_PLUGINS: PluginManifest[] = [
 export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   mode,
   user,
-  firestoreOnline,
+  backendOffline,
   driveConnected,
   activeModel,
   dualPaneDefault,
@@ -101,6 +108,8 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   onChangeTheme,
   onToggleDualPaneDefault,
   onSignInGoogle,
+  onSignInEmail,
+  onRegisterEmail,
   onSignOut,
   onConnectDrive,
   onDisconnectDrive,
@@ -108,6 +117,8 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   onBackendUrlChanged,
   onNotify,
 }) => {
+  const isNativeApp = isNativeCapacitorApp();
+
   // Plugins state
   const [plugins, setPlugins] = useState<PluginManifest[]>(() => {
     try {
@@ -120,32 +131,41 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   const [manifestJson, setManifestJson] = useState('');
   const [showRegister, setShowRegister] = useState(false);
 
-  // Settings / Gemini / Backend URL state
+  // Settings / Gemini / Backend URL / Auth state
   const [modelStatus, setModelStatus] = useState<GeminiModelStatus | null>(null);
   const [checkingModel, setCheckingModel] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
+  const [authTab, setAuthTab] = useState<'signin' | 'register'>('signin');
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
   const [backendUrlInput, setBackendUrlInput] = useState(() => getApiBaseUrl());
 
   const checkModelStatus = useCallback(
-    async (modelOverride?: string) => {
+    async (modelOverride?: string, silentOnError = false) => {
+      if (backendOffline) {
+        setModelStatus(null);
+        return;
+      }
       setCheckingModel(true);
       try {
         const res = await api.checkGeminiStatus(modelOverride);
         setModelStatus(res);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : 'Failed to verify Gemini model availability', 'error');
+        if (!silentOnError) {
+          onNotify(err instanceof Error ? err.message : 'Failed to verify Gemini model availability', 'error');
+        }
       } finally {
         setCheckingModel(false);
       }
     },
-    [onNotify],
+    [backendOffline, onNotify],
   );
 
   useEffect(() => {
-    if (mode === 'settings') {
-      void checkModelStatus();
+    if (mode === 'settings' && !backendOffline) {
+      void checkModelStatus(undefined, true);
     }
-  }, [mode, checkModelStatus]);
+  }, [mode, backendOffline, checkModelStatus]);
 
   const persistPlugins = (next: PluginManifest[]) => {
     setPlugins(next);
@@ -196,6 +216,10 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   };
 
   const handleSwitchModel = async (modelId: string) => {
+    if (backendOffline) {
+      onNotify('Connect a Backend Server URL above before switching server Gemini models.', 'error');
+      return;
+    }
     try {
       const res = await api.setGeminiModel(modelId);
       onModelChanged(res.activeModel);
@@ -203,6 +227,27 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       await checkModelStatus(res.activeModel);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to switch model', 'error');
+    }
+  };
+
+  const handleEmailAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!emailInput.trim() || !passwordInput) {
+      onNotify('Enter both your email address and password.', 'error');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      if (authTab === 'signin') {
+        await onSignInEmail(emailInput, passwordInput);
+      } else {
+        await onRegisterEmail(emailInput, passwordInput);
+      }
+      setPasswordInput('');
+    } catch {
+      // Error toast is already surfaced by parent callback
+    } finally {
+      setAuthBusy(false);
     }
   };
 
@@ -310,6 +355,76 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
     );
   }
 
+  const backendServerCard = (
+    <section
+      className={`bg-slate-900/90 border rounded-lg p-5 space-y-4 ${
+        backendOffline ? 'border-amber-500/60' : 'border-slate-800'
+      }`}
+    >
+      <div className="flex items-start gap-2.5">
+        <Smartphone className={`w-5 h-5 shrink-0 mt-0.5 ${backendOffline ? 'text-amber-400' : 'text-cyan-400'}`} />
+        <div>
+          <h3 className="text-sm font-semibold text-slate-100">Android APK &amp; Backend Server URL</h3>
+          <p className="text-xs text-slate-400 mt-0.5">
+            {backendOffline
+              ? 'Backend server is not connected yet. Enter your hosted AI Manager server URL below to enable workspace files, APK analysis, terminal execution, and Gemini AI.'
+              : 'Package ID: com.aimanager.workstation · Connect an installed Android APK to your deployed AI Manager backend.'}
+          </p>
+        </div>
+      </div>
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          try {
+            const saved = setApiBaseUrl(backendUrlInput);
+            setBackendUrlInput(saved);
+            onNotify(saved ? `Connected API client to ${saved}` : 'Reset API client to same-origin web server');
+            onBackendUrlChanged();
+          } catch (err) {
+            onNotify(err instanceof Error ? err.message : 'Invalid server URL', 'error');
+          }
+        }}
+        className="space-y-2.5"
+      >
+        <label htmlFor="apk-backend-url" className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
+          <Server className="w-3.5 h-3.5 text-cyan-400" />
+          Backend Server URL (for installed Android APK)
+        </label>
+        <div className="flex flex-wrap gap-2">
+          <input
+            id="apk-backend-url"
+            type="url"
+            value={backendUrlInput}
+            onChange={(e) => setBackendUrlInput(e.target.value)}
+            placeholder="Leave blank for web same-origin, or enter https://your-server-url"
+            className="flex-1 min-w-[220px] bg-slate-950 border border-slate-700 rounded-md px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+          />
+          <button
+            type="submit"
+            className="px-3.5 py-2 rounded-md bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 whitespace-nowrap"
+          >
+            Save &amp; Connect
+          </button>
+          {backendUrlInput && (
+            <button
+              type="button"
+              onClick={() => {
+                setApiBaseUrl('');
+                setBackendUrlInput('');
+                onNotify('Reset API client to same-origin web server');
+                onBackendUrlChanged();
+              }}
+              className="px-3 py-2 rounded-md border border-slate-700 bg-slate-950 text-xs text-slate-300 hover:bg-slate-800 whitespace-nowrap"
+            >
+              Reset
+            </button>
+          )}
+        </div>
+      </form>
+    </section>
+  );
+
   // =========================================================================
   // MODE 2: WORKSTATION SETTINGS
   // =========================================================================
@@ -318,9 +433,12 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       <div className="border-b border-slate-800 pb-4">
         <h2 className="text-xl font-semibold text-slate-100 tracking-tight">Workstation Settings &amp; Integrations</h2>
         <p className="text-sm text-slate-400 mt-1">
-          Configure appearance themes, Android APK backend connectivity, Google Account sync, Google Drive, and Gemini model verification.
+          Configure appearance themes, Android APK backend connectivity, account sign-in, Google Workspace (Drive, Picker, Gmail), and Gemini model verification.
         </p>
       </div>
+
+      {/* Promote Backend Server URL card to the top when running offline */}
+      {backendOffline && backendServerCard}
 
       {/* Appearance & Theme (Dark / Light / System) */}
       <section className="bg-slate-900/90 border border-slate-800 rounded-lg p-5 space-y-4">
@@ -392,26 +510,21 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
         </div>
       </section>
 
-      {/* Account & Firestore Cloud Sync */}
+      {/* Account & Cloud Sync */}
       <section className="bg-slate-900/90 border border-slate-800 rounded-lg p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <UserCircle2 className="w-5 h-5 text-cyan-400" />
-            <div>
-              <h3 className="text-sm font-semibold text-slate-100">Google Account &amp; Firebase Cloud Sync</h3>
-              <p className="text-xs text-slate-400">
-                Optional sign-in syncs your bookmarks, model preference, and audit history to Firestore. Local workspace works offline without sign-in.
-              </p>
-            </div>
+        <div className="flex items-center gap-2.5">
+          <UserCircle2 className="w-5 h-5 text-cyan-400" />
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">Account &amp; Cloud Sync</h3>
+            <p className="text-xs text-slate-400">
+              Sign in to sync your bookmarks, preferences, and audit history. Local workspace tools work without sign-in.
+            </p>
           </div>
-          <span className={`text-xs font-mono ${firestoreOnline ? 'text-emerald-400' : 'text-amber-400'}`}>
-            Firestore: {firestoreOnline ? 'Reachable' : 'Offline Mode'}
-          </span>
         </div>
 
-        <div className="bg-slate-950 border border-slate-800 rounded-md p-4 flex flex-wrap items-center justify-between gap-4">
+        <div className="bg-slate-950 border border-slate-800 rounded-md p-4 space-y-4">
           {user ? (
-            <>
+            <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
                 <div className="text-sm font-medium text-slate-100">{user.displayName || 'Signed-in Developer'}</div>
                 <div className="text-xs font-mono text-slate-400">{user.email}</div>
@@ -432,56 +545,126 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
                 <LogOut className="w-3.5 h-3.5" />
                 Sign Out
               </button>
-            </>
+            </div>
           ) : (
             <>
-              <div className="text-xs text-slate-400">Not signed in. Bookmarks and settings are currently stored locally.</div>
-              <button
-                type="button"
-                disabled={authBusy}
-                onClick={async () => {
-                  setAuthBusy(true);
-                  try {
-                    await onSignInGoogle();
-                  } finally {
-                    setAuthBusy(false);
-                  }
-                }}
-                className="inline-flex items-center gap-2.5 px-3.5 py-2 rounded-[4px] bg-white text-[#1F1F1F] border border-[#747775] text-xs font-medium hover:bg-slate-100 transition-colors"
-              >
-                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    fill="#4285F4"
-                    d="M23.49 12.27c0-.79-.07-1.55-.2-2.27H12v4.3h6.44a5.5 5.5 0 0 1-2.39 3.61v3h3.87c2.26-2.08 3.57-5.15 3.57-8.64Z"
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs text-slate-400">
+                  {isNativeApp
+                    ? 'Inside the Android APK, use Email & Password below (Google OAuth popups require Chrome or a desktop browser).'
+                    : 'Sign in with Google or an Email & Password account.'}
+                </div>
+                {!isNativeApp && (
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={async () => {
+                      setAuthBusy(true);
+                      try {
+                        await onSignInGoogle();
+                      } finally {
+                        setAuthBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-2.5 px-3.5 py-2 rounded-[4px] bg-white text-[#1F1F1F] border border-[#747775] text-xs font-medium hover:bg-slate-100 transition-colors"
+                  >
+                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                      <path
+                        fill="#4285F4"
+                        d="M23.49 12.27c0-.79-.07-1.55-.2-2.27H12v4.3h6.44a5.5 5.5 0 0 1-2.39 3.61v3h3.87c2.26-2.08 3.57-5.15 3.57-8.64Z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M12 24c3.24 0 5.95-1.07 7.93-2.91l-3.87-3c-1.07.72-2.44 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.28v3.1A12 12 0 0 0 12 24Z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M5.28 14.29a7.2 7.2 0 0 1 0-4.58v-3.1H1.28a12 12 0 0 0 0 10.78l4-3.1Z"
+                      />
+                      <path
+                        fill="#EA4335"
+                        d="M12 4.76c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.61l4 3.1c.95-2.84 3.6-4.95 6.72-4.95Z"
+                      />
+                    </svg>
+                    Sign in with Google
+                  </button>
+                )}
+              </div>
+
+              {/* Email & Password Form (compatible with Android WebView & all web browsers) */}
+              <form onSubmit={(e) => void handleEmailAuthSubmit(e)} className="border-t border-slate-800 pt-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-300">
+                    <KeyRound className="w-3.5 h-3.5 text-cyan-400" />
+                    Email &amp; Password Sign-In
+                  </span>
+                  <div className="inline-flex rounded border border-slate-700 overflow-hidden text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setAuthTab('signin')}
+                      className={`px-2.5 py-1 font-medium ${
+                        authTab === 'signin' ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Sign In
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAuthTab('register')}
+                      className={`px-2.5 py-1 font-medium ${
+                        authTab === 'register' ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Create Account
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <input
+                    type="email"
+                    autoComplete="email"
+                    aria-label="Email address"
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    placeholder="developer@example.com"
+                    className="bg-slate-900 border border-slate-700 rounded-md px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
                   />
-                  <path
-                    fill="#34A853"
-                    d="M12 24c3.24 0 5.95-1.07 7.93-2.91l-3.87-3c-1.07.72-2.44 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.28v3.1A12 12 0 0 0 12 24Z"
+                  <input
+                    type="password"
+                    autoComplete={authTab === 'signin' ? 'current-password' : 'new-password'}
+                    aria-label="Password"
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    placeholder="Password (min. 6 characters)"
+                    className="bg-slate-900 border border-slate-700 rounded-md px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
                   />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.28 14.29a7.2 7.2 0 0 1 0-4.58v-3.1H1.28a12 12 0 0 0 0 10.78l4-3.1Z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 4.76c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.61l4 3.1c.95-2.84 3.6-4.95 6.72-4.95Z"
-                  />
-                </svg>
-                Sign in with Google
-              </button>
+                </div>
+
+                <div className="flex items-center justify-end">
+                  <button
+                    type="submit"
+                    disabled={authBusy}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 disabled:opacity-50"
+                  >
+                    <Mail className="w-3.5 h-3.5" />
+                    {authBusy ? 'Please wait...' : authTab === 'signin' ? 'Sign In with Email' : 'Create Account'}
+                  </button>
+                </div>
+              </form>
             </>
           )}
         </div>
       </section>
 
-      {/* Google Drive Authorization */}
+      {/* Google Workspace (Drive, Picker & Gmail) Authorization */}
       <section className="bg-slate-900/90 border border-slate-800 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-start gap-2.5">
           <Cloud className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
           <div>
-            <h3 className="text-sm font-semibold text-slate-100">Google Drive Integration</h3>
+            <h3 className="text-sm font-semibold text-slate-100">Google Workspace (Drive, Picker &amp; Gmail)</h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              Separate OAuth scope (<span className="font-mono text-slate-300">drive</span>). Access token is held strictly in browser memory and never sent to Gemini.
+              Connect Google Drive, Google Picker, and Gmail using client-side OAuth. Access tokens stay strictly in memory and are cleared on sign-out.
             </p>
           </div>
         </div>
@@ -500,9 +683,27 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
           <button
             type="button"
             onClick={() => void onConnectDrive()}
-            className="px-3.5 py-1.5 rounded border border-cyan-500/40 bg-cyan-500/10 text-xs font-medium text-cyan-300 hover:bg-cyan-500/20"
+            className="inline-flex items-center gap-2.5 px-3.5 py-2 rounded-[4px] bg-white text-[#1F1F1F] border border-[#747775] text-xs font-medium hover:bg-slate-100 transition-colors"
           >
-            Connect Google Drive
+            <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                fill="#4285F4"
+                d="M23.49 12.27c0-.79-.07-1.55-.2-2.27H12v4.3h6.44a5.5 5.5 0 0 1-2.39 3.61v3h3.87c2.26-2.08 3.57-5.15 3.57-8.64Z"
+              />
+              <path
+                fill="#34A853"
+                d="M12 24c3.24 0 5.95-1.07 7.93-2.91l-3.87-3c-1.07.72-2.44 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.28v3.1A12 12 0 0 0 12 24Z"
+              />
+              <path
+                fill="#FBBC05"
+                d="M5.28 14.29a7.2 7.2 0 0 1 0-4.58v-3.1H1.28a12 12 0 0 0 0 10.78l4-3.1Z"
+              />
+              <path
+                fill="#EA4335"
+                d="M12 4.76c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.61l4 3.1c.95-2.84 3.6-4.95 6.72-4.95Z"
+              />
+            </svg>
+            Sign in with Google
           </button>
         )}
       </section>
@@ -515,15 +716,15 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
             <div>
               <h3 className="text-sm font-semibold text-slate-100">Gemini Model Configuration</h3>
               <p className="text-xs text-slate-400">
-                Credentials stay strictly on the server (<span className="font-mono">GEMINI_API_KEY</span>). Models are never silently substituted.
+                API credentials are managed strictly on the server via <span className="font-mono">GEMINI_API_KEY</span> (AI Studio Settings → Secrets or your host environment)—never stored in the browser or APK.
               </p>
             </div>
           </div>
           <button
             type="button"
-            disabled={checkingModel}
+            disabled={checkingModel || backendOffline}
             onClick={() => void checkModelStatus(activeModel)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-slate-700 bg-slate-950 text-xs font-medium text-slate-200 hover:bg-slate-800"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-slate-700 bg-slate-950 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${checkingModel ? 'animate-spin' : ''}`} />
             Verify Model
@@ -558,16 +759,25 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
           })}
         </div>
 
-        {modelStatus && (
-          <div className="bg-slate-950 border border-slate-800 rounded p-3 text-xs font-mono space-y-1">
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">Active Model: {modelStatus.activeModel}</span>
-              <span className={modelStatus.available ? 'text-emerald-400' : 'text-amber-400'}>
-                {modelStatus.available ? 'Verified Available' : 'Configuration Required'}
-              </span>
-            </div>
-            {modelStatus.error && <div className="text-amber-300">{modelStatus.error}</div>}
+        {backendOffline ? (
+          <div className="bg-slate-950 border border-amber-500/40 rounded p-3 text-xs text-amber-200 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>
+              Connect your hosted AI Manager Backend Server URL above (with <span className="font-mono">GEMINI_API_KEY</span> set on that server) to verify models and run the AI Agent.
+            </span>
           </div>
+        ) : (
+          modelStatus && (
+            <div className="bg-slate-950 border border-slate-800 rounded p-3 text-xs font-mono space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Active Model: {modelStatus.activeModel}</span>
+                <span className={modelStatus.available ? 'text-emerald-400' : 'text-amber-400'}>
+                  {modelStatus.available ? 'Verified Available' : 'Server Configuration Required'}
+                </span>
+              </div>
+              {modelStatus.error && <div className="text-amber-300 font-sans">{modelStatus.error}</div>}
+            </div>
+          )
         )}
       </section>
 
@@ -615,72 +825,8 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
         </div>
       </section>
 
-      {/* Android APK Packaging & Remote Backend URL */}
-      <section className="bg-slate-900/90 border border-slate-800 rounded-lg p-5 space-y-4">
-        <div className="flex items-start gap-2.5">
-          <Smartphone className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
-          <div>
-            <h3 className="text-sm font-semibold text-slate-100">Android APK &amp; Backend Server URL</h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Package ID: <span className="font-mono text-slate-300">com.aimanager.workstation</span> · Push to GitHub to automatically build and publish the Android APK under your repository&apos;s Releases tab.
-            </p>
-          </div>
-        </div>
-
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            try {
-              const saved = setApiBaseUrl(backendUrlInput);
-              setBackendUrlInput(saved);
-              onNotify(
-                saved
-                  ? `Connected API client to ${saved}`
-                  : 'Reset API client to same-origin web server',
-              );
-              onBackendUrlChanged();
-            } catch (err) {
-              onNotify(err instanceof Error ? err.message : 'Invalid server URL', 'error');
-            }
-          }}
-          className="space-y-2.5"
-        >
-          <label htmlFor="apk-backend-url" className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
-            <Server className="w-3.5 h-3.5 text-cyan-400" />
-            Backend Server URL (for installed Android APK)
-          </label>
-          <div className="flex flex-wrap gap-2">
-            <input
-              id="apk-backend-url"
-              type="url"
-              value={backendUrlInput}
-              onChange={(e) => setBackendUrlInput(e.target.value)}
-              placeholder="Leave blank for web same-origin, or enter https://your-server-url"
-              className="flex-1 min-w-[220px] bg-slate-950 border border-slate-700 rounded-md px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
-            />
-            <button
-              type="submit"
-              className="px-3.5 py-2 rounded-md bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 whitespace-nowrap"
-            >
-              Save &amp; Connect
-            </button>
-            {backendUrlInput && (
-              <button
-                type="button"
-                onClick={() => {
-                  setApiBaseUrl('');
-                  setBackendUrlInput('');
-                  onNotify('Reset API client to same-origin web server');
-                  onBackendUrlChanged();
-                }}
-                className="px-3 py-2 rounded-md border border-slate-700 bg-slate-950 text-xs text-slate-300 hover:bg-slate-800 whitespace-nowrap"
-              >
-                Reset
-              </button>
-            )}
-          </div>
-        </form>
-      </section>
+      {/* Android APK Packaging & Remote Backend URL (shown at bottom when online) */}
+      {!backendOffline && backendServerCard}
     </div>
   );
 };

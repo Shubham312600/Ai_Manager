@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Bug,
   Check,
   CheckCircle2,
+  FolderTree,
   GitPullRequestDraft,
   RefreshCw,
   RotateCcw,
@@ -16,6 +18,7 @@ import type {
   AgentMessage,
   GeminiModelStatus,
   ProjectAuditReport,
+  ProjectIndexMap,
   StagedPatch,
 } from '../types/workstation';
 import { api } from '../services/api';
@@ -24,16 +27,35 @@ interface AiAgentViewProps {
   initialPrompt: string | null;
   activeFile: string | null;
   activeProject: string;
+  backendOffline?: boolean;
+  onOpenSettings?: () => void;
   onPatchApplied: () => void;
   onAuditCompleted: (report: ProjectAuditReport) => void;
   onModelChanged?: (model: string) => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
 
+const AGENT_TOOL_LIST = [
+  'build_project_index · Map languages, entry points & configs',
+  'list_files · Read workspace directories',
+  'read_file · Read numbered UTF-8 source files',
+  'search_files · Project-wide symbol & text search',
+  'propose_patch · Stage diff with SHA-256 conflict hash',
+  'compare_files · Unified diff between two files',
+  'create_checkpoint / list_checkpoints · Safe snapshots',
+  'run_code · Execute scripts (.js, .ts, .py, .sh, C/C++)',
+  'run_terminal · Allowlisted build & test commands',
+  'inspect_build_capabilities · Real host toolchain probe',
+  'list_apks / inspect_apk · Decode AXML, ARSC & DEX/Smali',
+  'trace_apk_element · Tap-to-Code UI handler evidence',
+];
+
 export const AiAgentView: React.FC<AiAgentViewProps> = ({
   initialPrompt,
   activeFile,
   activeProject,
+  backendOffline = false,
+  onOpenSettings,
   onPatchApplied,
   onAuditCompleted,
   onModelChanged,
@@ -47,6 +69,11 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
 
+  const [projectIndex, setProjectIndex] = useState<ProjectIndexMap | null>(null);
+  const [loadingIndex, setLoadingIndex] = useState(false);
+  const [repairTarget, setRepairTarget] = useState('projects/script-lab/benchmark.js');
+  const [repairing, setRepairing] = useState(false);
+
   const [patches, setPatches] = useState<StagedPatch[]>([]);
   const [selectedPatchId, setSelectedPatchId] = useState<string | null>(null);
 
@@ -54,19 +81,42 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
   const [auditing, setAuditing] = useState(false);
   const [audits, setAudits] = useState<ProjectAuditReport[]>([]);
 
-  const checkModel = useCallback(async (modelOverride?: string) => {
-    setCheckingModel(true);
-    try {
-      const status = await api.checkGeminiStatus(modelOverride);
-      setModelStatus(status);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Model check failed', 'error');
-    } finally {
-      setCheckingModel(false);
-    }
-  }, [onNotify]);
+  const checkModel = useCallback(
+    async (modelOverride?: string, silentOnOffline = false) => {
+      if (backendOffline) return;
+      setCheckingModel(true);
+      try {
+        const status = await api.checkGeminiStatus(modelOverride);
+        setModelStatus(status);
+      } catch (err) {
+        if (!silentOnOffline) {
+          onNotify(err instanceof Error ? err.message : 'Model check failed', 'error');
+        }
+      } finally {
+        setCheckingModel(false);
+      }
+    },
+    [backendOffline, onNotify],
+  );
+
+  const loadProjectIndex = useCallback(
+    async (targetPath = activeProject || 'projects', refresh = false) => {
+      if (backendOffline) return;
+      setLoadingIndex(true);
+      try {
+        const res = await api.getProjectIndex(targetPath, refresh);
+        setProjectIndex(res.index);
+      } catch {
+        // Ignore initial index errors
+      } finally {
+        setLoadingIndex(false);
+      }
+    },
+    [activeProject, backendOffline],
+  );
 
   const loadPatchesAndAudits = useCallback(async () => {
+    if (backendOffline) return;
     try {
       const [pRes, aRes] = await Promise.all([api.listPatches(), api.listAudits()]);
       setPatches(pRes.patches);
@@ -75,12 +125,15 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
     } catch {
       // ignore initial
     }
-  }, [selectedPatchId]);
+  }, [backendOffline, selectedPatchId]);
 
   useEffect(() => {
-    checkModel();
-    loadPatchesAndAudits();
-  }, [checkModel, loadPatchesAndAudits]);
+    if (!backendOffline) {
+      void checkModel(undefined, true);
+      void loadPatchesAndAudits();
+      void loadProjectIndex(activeProject || 'projects', false);
+    }
+  }, [backendOffline, activeProject, checkModel, loadPatchesAndAudits, loadProjectIndex]);
 
   useEffect(() => {
     if (initialPrompt) {
@@ -95,6 +148,12 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
     }
   }, [activeProject]);
 
+  useEffect(() => {
+    if (activeFile && /\.(js|ts|py|sh|c|cpp)$/i.test(activeFile)) {
+      setRepairTarget(activeFile);
+    }
+  }, [activeFile]);
+
   const handleModelSwitch = async (nextModel: string) => {
     try {
       await api.setGeminiModel(nextModel);
@@ -108,7 +167,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || sending) return;
+    if (!input.trim() || sending || backendOffline) return;
     const promptText = input.trim();
     const userMsg: AgentMessage = {
       id: `u_${Date.now()}`,
@@ -134,6 +193,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
         model: res.model,
         toolCalls: res.toolCalls,
         stagedPatchIds: res.stagedPatchIds,
+        workflowStages: res.workflowStages,
       };
       setMessages((prev) => [...prev, assistantMsg]);
       if (res.stagedPatchIds.length > 0) {
@@ -158,8 +218,62 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
     }
   };
 
+  const handleRunAutoRepair = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!repairTarget.trim() || repairing || backendOffline) return;
+    setRepairing(true);
+    setSubTab('agent');
+    const target = repairTarget.trim();
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `u_${Date.now()}`,
+        role: 'user',
+        content: `Run & Self-Repair: ${target}`,
+        timestamp: new Date().toISOString(),
+      },
+    ]);
+    try {
+      const res = await api.runAutoRepair(target);
+      const execSummary = `Executed ${res.execution.command} → exit ${res.execution.exitCode ?? 'err'} (${res.execution.durationMs}ms)`;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `a_${Date.now()}`,
+          role: 'assistant',
+          content: `${execSummary}\n\n${res.reply}`,
+          timestamp: new Date().toISOString(),
+          model: res.model,
+          toolCalls: res.toolCalls,
+          stagedPatchIds: res.stagedPatchIds,
+          workflowStages: res.workflowStages,
+        },
+      ]);
+      if (res.stagedPatchIds.length > 0) {
+        await loadPatchesAndAudits();
+        setSelectedPatchId(res.stagedPatchIds[0]);
+        onNotify(`Self-Repair staged ${res.stagedPatchIds.length} patch(es) in Live Change View.`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Auto-repair failed';
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `err_${Date.now()}`,
+          role: 'assistant',
+          content: '',
+          error: msg,
+          timestamp: new Date().toISOString(),
+        },
+      ]);
+    } finally {
+      setRepairing(false);
+    }
+  };
+
   const handleRunAudit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (backendOffline) return;
     setAuditing(true);
     try {
       const res = await api.runProjectAudit(auditTarget.trim());
@@ -173,9 +287,9 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
     }
   };
 
-  const handleResolvePatch = async (patchId: string, action: 'apply' | 'reject' | 'revert') => {
+  const handleResolvePatch = async (patchId: string, action: 'apply' | 'reject' | 'revert', force = false) => {
     try {
-      const res = await api.resolvePatch(patchId, action);
+      const res = await api.resolvePatch(patchId, action, force);
       await loadPatchesAndAudits();
       if (action === 'apply') {
         onNotify(`Applied patch to ${res.patch.filePath} (checkpoint ${res.checkpointId ?? 'saved'})`);
@@ -187,6 +301,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
         onNotify(`Rejected patch for ${res.patch.filePath}`);
       }
     } catch (err) {
+      await loadPatchesAndAudits();
       onNotify(err instanceof Error ? err.message : 'Patch action failed', 'error');
     }
   };
@@ -196,21 +311,21 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
 
   return (
     <div className="p-6 max-w-[1480px] mx-auto space-y-5">
-      {/* Header & Model Verification Bar */}
+      {/* Header & Sub-Tabs */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-800/80 pb-4">
         <div className="space-y-1">
-          <h1 className="text-xl font-bold text-slate-50">Gemini Autonomous Coding Agent</h1>
+          <h1 className="text-xl font-bold text-slate-50">Gemini Autonomous Development Agent</h1>
           <p className="text-xs text-slate-400">
-            Inspect → Plan → Stage Diff → Manual Approval → Verify. Server-side Gemini proxy with strict model verification.
+            Understand → Inspect → Plan → Stage Diff → Test → Repair → Verify → Report. Real workstation tools with conflict-checked patching.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 max-w-full">
-          <div className="flex items-center p-0.5 bg-panel border border-slate-800 rounded-lg overflow-x-auto max-w-full">
+          <div className="flex flex-wrap items-center p-0.5 bg-panel border border-slate-800 rounded-lg max-w-full">
             <button
               type="button"
               onClick={() => setSubTab('agent')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
                 subTab === 'agent' ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -219,31 +334,29 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             <button
               type="button"
               onClick={() => setSubTab('changes')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
                 subTab === 'changes' ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              Live Change View ({pendingCount})
+              Live Changes ({pendingCount})
             </button>
             <button
               type="button"
               onClick={() => setSubTab('audit')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
                 subTab === 'audit' ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              Project Auditor
+              Auditor
             </button>
           </div>
         </div>
       </div>
 
-      {/* Model Availability Status Banner (Strict Part 8 Rule) */}
+      {/* Model Availability Bar */}
       <div
         className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
-          modelStatus?.available
-            ? 'bg-panel border-slate-800'
-            : 'bg-amber-950/20 border-amber-500/40'
+          modelStatus?.available ? 'bg-panel border-slate-800' : 'bg-amber-950/20 border-amber-500/40'
         }`}
       >
         <div className="flex items-center gap-2.5 min-w-0">
@@ -257,23 +370,47 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
               Active Model: <span className="font-mono text-cyan-300">{modelStatus?.activeModel ?? 'gemini-3.5-flash-lite'}</span>
               {' · '}
               <span className={modelStatus?.available ? 'text-emerald-400' : 'text-amber-300'}>
-                {checkingModel ? 'Verifying live API...' : modelStatus?.available ? 'Verified Available' : 'Unavailable / Config Error'}
+                {backendOffline
+                  ? 'Backend Server Required'
+                  : checkingModel
+                    ? 'Verifying live API...'
+                    : modelStatus?.available
+                      ? 'Verified Available'
+                      : 'Server Secret Required'}
               </span>
             </p>
-            {modelStatus?.error && <p className="text-amber-200/90 mt-0.5 break-words">{modelStatus.error}</p>}
+            {backendOffline ? (
+              <p className="text-amber-200/90 mt-0.5 break-words">
+                Gemini runs through your backend server using its <span className="font-mono">GEMINI_API_KEY</span> secret. Connect your Backend Server URL in Settings to chat and audit.
+              </p>
+            ) : (
+              modelStatus?.error && <p className="text-amber-200/90 mt-0.5 break-words">{modelStatus.error}</p>
+            )}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto max-w-full">
+          {backendOffline && onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-400 text-slate-950 font-semibold text-xs hover:bg-amber-300 whitespace-nowrap shrink-0"
+            >
+              Configure Server URL
+            </button>
+          )}
           <select
             aria-label="Explicitly select verified Gemini model"
+            disabled={backendOffline}
             value={modelStatus?.activeModel ?? 'gemini-3.5-flash-lite'}
             onChange={(e) => handleModelSwitch(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg bg-canvas border border-slate-700 font-mono text-xs text-slate-200 min-w-0 flex-1 sm:flex-none max-w-full"
+            className="px-2.5 py-1.5 rounded-lg bg-canvas border border-slate-700 font-mono text-xs text-slate-200 min-w-0 flex-1 sm:flex-none max-w-full disabled:opacity-50"
           >
-            {(modelStatus?.supportedAlternatives ?? [
-              { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', note: '' },
-              { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', note: '' },
-            ]).map((opt) => (
+            {(
+              modelStatus?.supportedAlternatives ?? [
+                { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', note: '' },
+                { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', note: '' },
+              ]
+            ).map((opt) => (
               <option key={opt.id} value={opt.id}>
                 {opt.label} ({opt.id})
               </option>
@@ -281,9 +418,9 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
           </select>
           <button
             type="button"
-            disabled={checkingModel}
+            disabled={checkingModel || backendOffline}
             onClick={() => checkModel()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-slate-200 hover:border-cyan-500/50 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-slate-200 hover:border-cyan-500/50 whitespace-nowrap shrink-0 disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${checkingModel ? 'animate-spin' : ''}`} />
             Verify
@@ -295,18 +432,18 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
       {subTab === 'agent' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-8 bg-panel border border-slate-800 rounded-xl flex flex-col min-h-[540px]">
-            <div className="flex-1 p-5 space-y-4 overflow-y-auto max-h-[520px]">
+            <div className="flex-1 p-5 space-y-4 overflow-y-auto max-h-[540px]">
               {messages.length === 0 ? (
-                <div className="space-y-4 py-6">
+                <div className="space-y-4 py-4">
                   <p className="text-sm text-slate-300">
-                    Ask Gemini to inspect workspace files, run scripts, analyze the imported APK, or stage a reviewed code patch.
+                    Give a technical engineering task. The agent will inspect the real project map and files, stage conflict-checked diffs for your approval, run sandboxed verification, and report honestly.
                   </p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {[
-                      'Inspect projects/pulse-web-app and propose a patch to add a task counter persistence feature.',
-                      'Run projects/script-lab/benchmark.js and report its verified output.',
-                      'Inspect apks/fieldops_sample_v1.apk and summarize its activities, permissions, and DEX classes.',
-                      'Review projects/script-lab/MainActivity.kt for potential Android lifecycle or null-safety risks.',
+                      'Build the project index for projects/pulse-web-app, inspect its entry files, and propose a targeted patch with line references.',
+                      'Run projects/script-lab/benchmark.js, inspect host build capabilities, and report verified execution output.',
+                      'Inspect apks/fieldops_sample_v1.apk and trace its main layout button to candidate DEX handler methods with evidence.',
+                      'Create a checkpoint for projects/script-lab and audit MainActivity.kt for lifecycle or null-safety defects.',
                     ].map((starter) => (
                       <button
                         key={starter}
@@ -334,8 +471,14 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                       <span>{new Date(m.timestamp).toLocaleTimeString()}</span>
                     </div>
 
+                    {m.workflowStages && m.workflowStages.length > 0 && (
+                      <div className="text-[11px] font-mono text-cyan-300/90 border-b border-slate-800/80 pb-2">
+                        Workflow: {m.workflowStages.join(' → ')}
+                      </div>
+                    )}
+
                     {m.toolCalls && m.toolCalls.length > 0 && (
-                      <div className="space-y-1.5 border-y border-slate-800/80 py-2">
+                      <div className="space-y-1.5 border-b border-slate-800/80 pb-2">
                         <p className="text-[11px] font-medium text-cyan-400">Executed Workspace Tools ({m.toolCalls.length})</p>
                         {m.toolCalls.map((tc) => (
                           <div key={tc.id} className="text-[11px] font-mono flex items-center justify-between gap-2 text-slate-300">
@@ -377,15 +520,15 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             <form onSubmit={handleSend} className="p-4 border-t border-slate-800 flex items-center gap-2.5">
               <input
                 type="text"
-                aria-label="Prompt Gemini Coding Agent"
+                aria-label="Prompt Gemini Autonomous Development Agent"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                placeholder="Ask Gemini to inspect files, audit code, run scripts, or stage a diff..."
+                placeholder="Describe a feature, bug fix, APK trace, or build/test task..."
                 className="flex-1 px-3.5 py-2.5 rounded-lg bg-canvas border border-slate-700 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
               />
               <button
                 type="submit"
-                disabled={sending || !input.trim()}
+                disabled={sending || backendOffline || !input.trim()}
                 className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-sm hover:bg-cyan-400 disabled:opacity-50 whitespace-nowrap"
               >
                 <Send className="w-4 h-4" />
@@ -394,34 +537,105 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             </form>
           </div>
 
-          {/* Right Panel: Active Context & Tool Registry */}
+          {/* Right Panel: Project Map, Auto-Repair & 14-Tool Registry */}
           <aside className="lg:col-span-4 space-y-4">
-            <div className="bg-panel border border-slate-800 rounded-xl p-5 space-y-3 text-xs">
+            {/* Section 3: Project Index Map */}
+            <div className="bg-panel border border-slate-800 rounded-xl p-4 space-y-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <FolderTree className="w-4 h-4 text-cyan-400" />
+                  <h2 className="text-sm font-semibold text-slate-100">Project Index Map</h2>
+                </div>
+                <button
+                  type="button"
+                  disabled={loadingIndex || backendOffline}
+                  onClick={() => void loadProjectIndex(activeProject || 'projects', true)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-700 text-[11px] text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${loadingIndex ? 'animate-spin' : ''}`} />
+                  Re-index
+                </button>
+              </div>
+              {projectIndex ? (
+                <div className="space-y-2 text-[11px]">
+                  <div className="font-mono text-slate-300">
+                    {projectIndex.projectPath} · {projectIndex.totalFiles} files · {projectIndex.totalFolders} folders
+                  </div>
+                  {projectIndex.languages.length > 0 && (
+                    <div className="text-slate-400">
+                      Languages:{' '}
+                      <span className="font-mono text-cyan-300">
+                        {projectIndex.languages.map((l) => `${l.language} (${l.count})`).join(', ')}
+                      </span>
+                    </div>
+                  )}
+                  {projectIndex.entryPoints.length > 0 && (
+                    <div className="text-slate-400">
+                      Entry points:{' '}
+                      <span className="font-mono text-slate-200">{projectIndex.entryPoints.slice(0, 4).join(', ')}</span>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="text-slate-500 text-[11px]">
+                  {backendOffline ? 'Connect backend server to inspect project structure.' : 'Indexing active workspace project...'}
+                </p>
+              )}
+            </div>
+
+            {/* Section 7: Error Detection & Self-Repair */}
+            <form onSubmit={handleRunAutoRepair} className="bg-panel border border-slate-800 rounded-xl p-4 space-y-2.5 text-xs">
+              <div className="flex items-center gap-2">
+                <Bug className="w-4 h-4 text-cyan-400" />
+                <h2 className="text-sm font-semibold text-slate-100">Run &amp; Self-Repair</h2>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Executes a real workspace file, captures actual stdout/stderr/exit code, and lets Gemini diagnose and stage a minimal fix.
+              </p>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  aria-label="Workspace file to execute and repair"
+                  value={repairTarget}
+                  onChange={(e) => setRepairTarget(e.target.value)}
+                  placeholder="projects/script-lab/benchmark.js"
+                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded bg-canvas border border-slate-700 font-mono text-[11px] text-slate-100"
+                />
+                <button
+                  type="submit"
+                  disabled={repairing || backendOffline || !repairTarget.trim()}
+                  className="px-3 py-1.5 rounded bg-cyan-500 text-slate-950 font-semibold text-xs hover:bg-cyan-400 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {repairing ? 'Running...' : 'Run & Repair'}
+                </button>
+              </div>
+            </form>
+
+            {/* Section 5: Real Tool Execution Registry */}
+            <div className="bg-panel border border-slate-800 rounded-xl p-4 space-y-2.5 text-xs">
               <div className="flex items-center gap-2">
                 <Wrench className="w-4 h-4 text-cyan-400" />
-                <h2 className="text-sm font-semibold text-slate-100">Active Agent Tool Registry</h2>
+                <h2 className="text-sm font-semibold text-slate-100">Workstation Tool Registry (14)</h2>
               </div>
-              <p className="text-slate-400">
-                Every tool executes real server-side workspace operations with strict path confinement and diff staging.
-              </p>
-              <ul className="space-y-1.5 font-mono text-slate-300">
-                <li>list_files · Read workspace directories</li>
-                <li>read_file · Read UTF-8 source files</li>
-                <li>search_files · Project-wide text search</li>
-                <li>propose_patch · Stage working-copy diff</li>
-                <li>run_code · Execute sandboxed scripts</li>
-                <li>inspect_apk · Parse real binary APKs</li>
+              <ul className="space-y-1 font-mono text-[11px] text-slate-300">
+                {AGENT_TOOL_LIST.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
               </ul>
-              <div className="pt-2 border-t border-slate-800 text-slate-400">
-                <p>Context File: <span className="font-mono text-slate-200">{activeFile ?? 'None'}</span></p>
-                <p>Context Project: <span className="font-mono text-slate-200">{activeProject}</span></p>
+              <div className="pt-2 border-t border-slate-800 text-[11px] text-slate-400 space-y-0.5">
+                <p>
+                  Active File: <span className="font-mono text-slate-200">{activeFile ?? 'None'}</span>
+                </p>
+                <p>
+                  Active Project: <span className="font-mono text-slate-200">{activeProject}</span>
+                </p>
               </div>
             </div>
           </aside>
         </div>
       )}
 
-      {/* Sub-Tab 2: Live Change View (Isolated Working Copy Diff Approval) */}
+      {/* Sub-Tab 2: Live Change View (Isolated Working Copy Diff & Conflict Detection) */}
       {subTab === 'changes' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-4 bg-panel border border-slate-800 rounded-xl overflow-hidden">
@@ -430,7 +644,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             </div>
             {patches.length === 0 ? (
               <div className="p-5 text-xs text-slate-500">
-                No patches staged yet. Ask the Gemini Coding Agent to propose a code edit to review its unified diff here.
+                No patches staged yet. Ask the Gemini Autonomous Development Agent to propose a code edit to review its unified diff here.
               </div>
             ) : (
               <div className="divide-y divide-slate-800/70">
@@ -450,14 +664,16 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                       <span className="text-rose-400">-{p.removedLines}</span> ·{' '}
                       <span
                         className={
-                          p.status === 'pending'
-                            ? 'text-amber-400'
-                            : p.status === 'applied'
-                              ? 'text-emerald-400'
-                              : 'text-slate-500'
+                          p.conflictDetected
+                            ? 'text-rose-400'
+                            : p.status === 'pending'
+                              ? 'text-amber-400'
+                              : p.status === 'applied'
+                                ? 'text-emerald-400'
+                                : 'text-slate-500'
                         }
                       >
-                        {p.status}
+                        {p.conflictDetected ? 'conflict' : p.status}
                       </span>
                     </p>
                   </button>
@@ -474,17 +690,28 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                     <h3 className="text-sm font-semibold text-slate-100">{selectedPatch.title}</h3>
                     <p className="text-xs text-slate-400 mt-0.5">{selectedPatch.explanation}</p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {selectedPatch.status === 'pending' && (
                       <>
-                        <button
-                          type="button"
-                          onClick={() => handleResolvePatch(selectedPatch.id, 'apply')}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-semibold text-xs hover:bg-emerald-400"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                          Approve &amp; Apply
-                        </button>
+                        {selectedPatch.conflictDetected ? (
+                          <button
+                            type="button"
+                            onClick={() => handleResolvePatch(selectedPatch.id, 'apply', true)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-semibold text-xs hover:bg-amber-400"
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                            Force Apply (With Checkpoint)
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleResolvePatch(selectedPatch.id, 'apply', false)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-semibold text-xs hover:bg-emerald-400"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            Approve &amp; Apply
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleResolvePatch(selectedPatch.id, 'reject')}
@@ -507,6 +734,14 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                     )}
                   </div>
                 </div>
+                {selectedPatch.conflictDetected && (
+                  <div className="px-5 py-2.5 bg-rose-950/40 border-b border-rose-500/40 text-xs text-rose-200 flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>
+                      Conflict detected: <span className="font-mono">{selectedPatch.filePath}</span> changed on disk since this patch was staged. Review before using Force Apply.
+                    </span>
+                  </div>
+                )}
                 <pre className="p-4 text-xs font-mono overflow-x-auto leading-6 max-h-[520px]">
                   {selectedPatch.unifiedDiff.split('\n').map((line, i) => (
                     <div
@@ -551,7 +786,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             </div>
             <button
               type="submit"
-              disabled={auditing}
+              disabled={auditing || backendOffline}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-xs hover:bg-cyan-400 disabled:opacity-50"
             >
               <Sparkles className="w-3.5 h-3.5" />
@@ -598,7 +833,9 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                           {f.line ? `:${f.line}` : ''}
                         </span>
                       </div>
-                      <p className="text-slate-400">Evidence: <span className="font-mono text-slate-300">{f.evidence}</span></p>
+                      <p className="text-slate-400">
+                        Evidence: <span className="font-mono text-slate-300">{f.evidence}</span>
+                      </p>
                       <p className="text-slate-400">Root Cause: {f.rootCause}</p>
                       <p className="text-cyan-300/90">Recommended Fix: {f.recommendedFix}</p>
                     </div>

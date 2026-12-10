@@ -157,3 +157,52 @@ test('executionEngine detects Node.js, executes real JS script, and blocks shell
     /is disabled/i,
   );
 });
+
+test('geminiAgent builds project index, detects patch conflicts before overwriting, and tracks 9-step workflow stages', async () => {
+  await ensureWorkspaceInitialized();
+  const {
+    buildProjectIndex,
+    createStagedPatch,
+    deriveWorkflowStages,
+    formatGeminiApiError,
+    resolveStagedPatch,
+  } = await import('../services/geminiAgent');
+
+  const idx = await buildProjectIndex('projects/pulse-web-app', true);
+  assert.ok(idx.totalFiles >= 3);
+  assert.ok(idx.languages.some((l) => l.language === 'HTML'));
+  assert.ok(idx.entryPoints.some((p) => p.endsWith('index.html')));
+
+  // Verify conflict detection prevents silent overwrite when file changes on disk after staging
+  const tmpPath = await createEntry('projects/script-lab', '_conflict_test.txt', 'file', 'line1\n');
+  const patch = await createStagedPatch({
+    filePath: tmpPath,
+    title: 'Test patch',
+    explanation: 'Update line1',
+    modifiedContent: 'line1_patched\n',
+    source: 'gemini-agent',
+  });
+  await writeTextFile(tmpPath, 'user_edited_concurrently\n');
+  await assert.rejects(() => resolveStagedPatch(patch.id, 'apply', false), /Conflict detected/);
+
+  // Force apply succeeds with auto-checkpoint
+  const applied = await resolveStagedPatch(patch.id, 'apply', true);
+  assert.equal(applied.patch.status, 'applied');
+  assert.ok(applied.checkpointId);
+  assert.equal((await readTextFile(tmpPath)).content, 'line1_patched\n');
+  await deleteToRecycleBin(tmpPath, true);
+
+  // Verify workflow stage mapping and Gemini error formatting
+  const stages = deriveWorkflowStages(
+    [
+      { id: '1', toolName: 'build_project_index', args: {}, status: 'ok', summary: 'Indexed', durationMs: 5 },
+      { id: '2', toolName: 'run_code', args: {}, status: 'ok', summary: 'Ran node (exit 1, 10ms)', durationMs: 10 },
+      { id: '3', toolName: 'propose_patch', args: {}, status: 'ok', summary: 'Staged patch', durationMs: 2 },
+      { id: '4', toolName: 'run_code', args: {}, status: 'ok', summary: 'Ran node (exit 0, 10ms)', durationMs: 10 },
+    ],
+    ['patch_1'],
+  );
+  assert.deepEqual(stages, ['Understand', 'Inspect', 'Plan', 'Implement', 'Review', 'Test', 'Repair', 'Verify', 'Report']);
+  assert.match(formatGeminiApiError(new Error('403 PERMISSION_DENIED'), 'gemini-4-hydrogen'), /Settings > Secrets/);
+});
+

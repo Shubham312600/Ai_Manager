@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { ArchiveInspection, FileEntry } from '../types/workstation';
 import { api, formatBytes, resolveApiUrl } from '../services/api';
+import { openGoogleDrivePicker, type PickedDriveFile } from '../services/googleWorkspace';
 
 interface DriveFileItem {
   id: string;
@@ -89,6 +90,8 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
     | { type: 'upload'; workspacePath: string }
   >(null);
   const [executingDriveAction, setExecutingDriveAction] = useState(false);
+  const [openingPicker, setOpeningPicker] = useState(false);
+  const [pickedFiles, setPickedFiles] = useState<PickedDriveFile[]>([]);
 
   // Network Storage state
   const [profiles, setProfiles] = useState<NetworkProfile[]>(() => {
@@ -329,6 +332,21 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
       onWorkspaceMutated();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Drive import failed', 'error');
+    }
+  };
+
+  const handleOpenGooglePicker = async () => {
+    if (!driveAccessToken) return;
+    setOpeningPicker(true);
+    try {
+      await openGoogleDrivePicker(driveAccessToken, (docs) => {
+        setPickedFiles(docs);
+        onNotify(`Selected ${docs.length} file${docs.length === 1 ? '' : 's'} with Google Picker`);
+      });
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to launch Google Picker', 'error');
+    } finally {
+      setOpeningPicker(false);
     }
   };
 
@@ -640,7 +658,16 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
             </p>
           </div>
           {driveAccessToken && (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={openingPicker}
+                onClick={() => void handleOpenGooglePicker()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 disabled:opacity-60"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                {openingPicker ? 'Opening Picker...' : 'Pick with Google Picker'}
+              </button>
               <button
                 type="button"
                 onClick={() => void fetchDriveFiles(driveQuery)}
@@ -664,10 +691,9 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
           <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-8 max-w-xl mx-auto text-center space-y-5">
             <Cloud className="w-10 h-10 text-cyan-400 mx-auto" />
             <div className="space-y-1.5">
-              <h3 className="text-base font-semibold text-slate-100">Authorize Google Drive Access</h3>
+              <h3 className="text-base font-semibold text-slate-100">Authorize Google Drive &amp; Picker Access</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Google Drive authorization is requested independently of app sign-in. Scope requested:{' '}
-                <span className="font-mono text-slate-300">https://www.googleapis.com/auth/drive</span>. Every Drive write or delete requires explicit confirmation.
+                Google Workspace authorization grants access to Google Drive, Google Picker, and Gmail for this browser session. Every Drive write, upload, or delete requires explicit confirmation.
               </p>
             </div>
             <div className="flex justify-center">
@@ -709,6 +735,48 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
           </div>
         ) : (
           <div className="space-y-5">
+            {pickedFiles.length > 0 && (
+              <div className="bg-slate-900/90 border border-cyan-500/40 rounded-lg p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-cyan-300">
+                    Selected via Google Picker ({pickedFiles.length})
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPickedFiles([])}
+                    className="text-[11px] text-slate-400 hover:text-slate-200"
+                  >
+                    Clear
+                  </button>
+                </div>
+                <div className="divide-y divide-slate-800">
+                  {pickedFiles.map((file) => (
+                    <div key={file.id} className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0">
+                        <div className="font-medium text-slate-100 truncate">{file.name}</div>
+                        <div className="text-[11px] font-mono text-slate-400 truncate">{file.mimeType}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleImportDriveFile({
+                            id: file.id,
+                            name: file.name,
+                            mimeType: file.mimeType,
+                            size: file.sizeBytes ? String(file.sizeBytes) : undefined,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20"
+                      >
+                        <Download className="w-3 h-3" />
+                        Import to Workspace
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Drive Actions Bar */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
               <form

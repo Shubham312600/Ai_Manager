@@ -10,6 +10,7 @@ export type DestinationId =
   | 'archive'
   | 'network'
   | 'drive'
+  | 'gmail'
   | 'terminal'
   | 'plugins'
   | 'settings';
@@ -280,9 +281,23 @@ export interface StagedPatch {
   unifiedDiff: string;
   addedLines: number;
   removedLines: number;
+  baseSha256: string;
+  conflictDetected?: boolean;
   status: 'pending' | 'applied' | 'rejected' | 'reverted';
   createdAt: string;
   source: 'gemini-agent' | 'apk-studio' | 'manual';
+}
+
+export interface ProjectIndexMap {
+  projectPath: string;
+  indexedAt: string;
+  totalFiles: number;
+  totalFolders: number;
+  languages: { language: string; count: number }[];
+  entryPoints: string[];
+  configFiles: string[];
+  apkFiles: string[];
+  sampleTree: string[];
 }
 
 export interface CheckpointRecord {
@@ -344,6 +359,7 @@ export interface AgentMessage {
   model?: string;
   toolCalls?: AgentToolCallLog[];
   stagedPatchIds?: string[];
+  workflowStages?: string[];
   error?: string;
 }
 

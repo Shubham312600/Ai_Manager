@@ -49,13 +49,15 @@ import {
   runConfinedTerminalCommand,
 } from './server/services/executionEngine';
 import {
+  buildProjectIndex,
   checkModelAvailability,
   createStagedPatch,
   getSelectedModel,
   getWorkspaceOverviewStats,
   listAuditReports,
-  listStagedPatches,
+  listStagedPatchesWithConflictCheck,
   resolveStagedPatch,
+  runAutoDebugRepair,
   runGeminiAgentTurn,
   runStructuredProjectAudit,
   setSelectedModel,
@@ -64,18 +66,35 @@ import {
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
 
-const ALLOWED_NATIVE_ORIGINS = new Set(
+function normalizeOrigin(raw?: string): string | null {
+  if (!raw) return null;
+  try {
+    return new URL(raw.trim()).origin;
+  } catch {
+    return null;
+  }
+}
+
+const ALLOWED_CROSS_ORIGINS = new Set(
   [
     'https://localhost',
     'http://localhost',
+    'http://localhost:3000',
     'capacitor://localhost',
-    ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',').map((s) => s.trim()) : []),
-  ].filter(Boolean),
+    normalizeOrigin(process.env.APP_URL),
+    ...(process.env.ALLOWED_ORIGIN ? process.env.ALLOWED_ORIGIN.split(',').map(normalizeOrigin) : []),
+    ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',').map(normalizeOrigin) : []),
+  ].filter((origin): origin is string => Boolean(origin)),
 );
 
 app.use('/api', (req, res, next) => {
   const origin = req.headers.origin;
-  if (origin && ALLOWED_NATIVE_ORIGINS.has(origin)) {
+  const host = req.headers.host;
+  const isSameHost =
+    Boolean(origin && host) &&
+    (origin === `https://${host}` || origin === `http://${host}`);
+
+  if (origin && (isSameHost || ALLOWED_CROSS_ORIGINS.has(origin))) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
@@ -578,12 +597,38 @@ app.post('/api/gemini/audit', async (req, res) => {
   }
 });
 
+app.get('/api/gemini/project-index', async (req, res) => {
+  try {
+    const projectPath = String(req.query.path ?? 'projects');
+    const refresh = req.query.refresh === 'true';
+    const index = await buildProjectIndex(projectPath, refresh);
+    res.json({ index });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/gemini/repair', async (req, res) => {
+  try {
+    const { filePath, errorContext } = req.body as { filePath?: string; errorContext?: string };
+    if (!filePath?.trim()) return res.status(400).json({ error: 'filePath is required' });
+    const result = await runAutoDebugRepair({ filePath: filePath.trim(), errorContext });
+    res.json(result);
+  } catch (err) {
+    handleApiError(res, err, 502);
+  }
+});
+
 app.get('/api/gemini/audits', (_req, res) => {
   res.json({ audits: listAuditReports() });
 });
 
-app.get('/api/patches', (_req, res) => {
-  res.json({ patches: listStagedPatches() });
+app.get('/api/patches', async (_req, res) => {
+  try {
+    res.json({ patches: await listStagedPatchesWithConflictCheck() });
+  } catch (err) {
+    handleApiError(res, err, 500);
+  }
 });
 
 app.post('/api/patches/stage', async (req, res) => {
@@ -617,7 +662,8 @@ app.post('/api/patches/:id/:action', async (req, res) => {
     if (!['apply', 'reject', 'revert'].includes(action)) {
       return res.status(400).json({ error: 'Invalid patch action' });
     }
-    const result = await resolveStagedPatch(req.params.id, action);
+    const force = Boolean((req.body as { force?: boolean } | undefined)?.force);
+    const result = await resolveStagedPatch(req.params.id, action, force);
     res.json(result);
   } catch (err) {
     handleApiError(res, err);

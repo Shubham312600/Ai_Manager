@@ -1,9 +1,14 @@
+import { Capacitor } from '@capacitor/core';
 import { initializeApp } from 'firebase/app';
 import {
+  createUserWithEmailAndPassword,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
+  signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -23,17 +28,68 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { ProjectAuditReport, UserBookmark } from '../types/workstation';
 
-export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive'];
+// Google Workspace OAuth scopes (Drive, Picker, and Gmail) — all configured in OAuth client
+export const WORKSPACE_SCOPES = [
+  'https://www.googleapis.com/auth/drive',
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.metadata.readonly',
+  'https://www.googleapis.com/auth/gmail.readonly',
+  'https://www.googleapis.com/auth/gmail.modify',
+  'https://www.googleapis.com/auth/gmail.send',
+  'https://www.googleapis.com/auth/gmail.labels',
+];
 
-const PROVISIONED_FIRESTORE_DB_ID = 'ai-studio-aimanager-ff30b7ea-b300-4b7f-ae78-bfe55eb8483e';
+export const DRIVE_SCOPES = WORKSPACE_SCOPES;
+
+export function isNativeCapacitorApp(): boolean {
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+}
+
+export function formatFirebaseAuthError(error: unknown): string {
+  const code =
+    error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : '';
+  const rawMessage = error instanceof Error ? error.message : String(error ?? '');
+
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'Sign-in was cancelled before completing.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return 'This domain is not authorized in Firebase Auth. Open the deployed web app URL or add this domain in Firebase Console → Authentication → Settings → Authorized domains.';
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return 'This sign-in method is not enabled in Firebase Console → Authentication → Sign-in method.';
+  }
+  if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
+    return 'Invalid email or password. Double-check your credentials or create a new account.';
+  }
+  if (code === 'auth/email-already-in-use') {
+    return 'An account with this email already exists. Switch to Sign In instead.';
+  }
+  if (code === 'auth/weak-password') {
+    return 'Password must be at least 6 characters long.';
+  }
+  if (code === 'auth/invalid-email') {
+    return 'Please enter a valid email address.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error while contacting Firebase Auth. Check your internet connection and retry.';
+  }
+  return rawMessage || 'Authentication failed. Please try again.';
+}
+
 const app = initializeApp(firebaseConfig);
-const firestoreDbId =
-  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || PROVISIONED_FIRESTORE_DB_ID;
-export const db = getFirestore(app, firestoreDbId);
+const configuredDbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+export const db = configuredDbId ? getFirestore(app, configuredDbId) : getFirestore(app);
 export const auth = getAuth(app);
 
-// Strictly in-memory Google Drive OAuth access token (never stored in localStorage/sessionStorage or sent to Gemini)
-let cachedDriveAccessToken: string | null = null;
+// Strictly in-memory Google Workspace OAuth access token (never stored in localStorage/sessionStorage or sent to Gemini)
+let cachedWorkspaceAccessToken: string | null = null;
 
 export enum OperationType {
   CREATE = 'create',
@@ -81,64 +137,150 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
 }
 
 export async function testFirestoreConnection(): Promise<boolean> {
+  if (!configuredDbId) {
+    return false;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Firebase Firestore client appears offline — verify firebase-applet-config.json.');
       return false;
     }
-    return true; // Expected permission-denied on non-existent test doc confirms live connectivity
+    return true;
   }
 }
 
 export function subscribeAuth(callback: (user: User | null) => void): () => void {
   return onAuthStateChanged(auth, (user) => {
     if (!user) {
-      cachedDriveAccessToken = null;
+      cachedWorkspaceAccessToken = null;
     }
     callback(user);
   });
 }
 
 /**
- * Standard Google Sign-In (separate from Google Drive authorization per Part 20).
+ * Completes a pending redirect-based Google Sign-In on mobile web browsers.
  */
-export async function signInWithGoogleAccount(): Promise<User> {
-  const provider = new GoogleAuthProvider();
-  const result = await signInWithPopup(auth, provider);
-  await syncUserProfile(result.user, 'gemini-3.5-flash-lite', true);
-  return result.user;
+export async function completePendingRedirectSignIn(): Promise<{ user: User; driveToken: string | null } | null> {
+  if (isNativeCapacitorApp()) return null;
+  try {
+    const result = await getRedirectResult(auth);
+    if (!result?.user) return null;
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (credential?.accessToken) {
+      cachedWorkspaceAccessToken = credential.accessToken;
+    }
+    await syncUserProfile(result.user, 'gemini-3.5-flash-lite', true).catch(() => {});
+    return { user: result.user, driveToken: cachedWorkspaceAccessToken };
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Explicit Google Drive authorization requesting Drive scope and caching the OAuth token in memory only.
+ * Standard Google Sign-In (separate from Workspace Drive/Gmail authorization).
+ * Uses popup on desktop web, redirect fallback if popups are blocked, and avoids
+ * launching broken external Chrome auth handlers from inside Capacitor Android WebView.
  */
-export async function connectGoogleDrive(): Promise<{ user: User; accessToken: string }> {
+export async function signInWithGoogleAccount(): Promise<User | null> {
+  if (isNativeCapacitorApp()) {
+    throw new Error(
+      'Google browser popups cannot complete inside a standalone Android WebView. Use Email & Password sign-in below, or open the web app in Chrome to sign in with Google.',
+    );
+  }
   const provider = new GoogleAuthProvider();
-  for (const scope of DRIVE_SCOPES) {
+  provider.setCustomParameters({ prompt: 'select_account' });
+  try {
+    const result = await signInWithPopup(auth, provider);
+    await syncUserProfile(result.user, 'gemini-3.5-flash-lite', true).catch(() => {});
+    return result.user;
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment') {
+      await signInWithRedirect(auth, provider);
+      return null;
+    }
+    throw new Error(formatFirebaseAuthError(err));
+  }
+}
+
+/**
+ * Email & Password Sign-In (works natively inside Android APK WebView and all browsers).
+ */
+export async function signInWithEmailAccount(email: string, password: string): Promise<User> {
+  try {
+    const result = await signInWithEmailAndPassword(auth, email.trim(), password);
+    await syncUserProfile(result.user, 'gemini-3.5-flash-lite', true).catch(() => {});
+    return result.user;
+  } catch (err) {
+    throw new Error(formatFirebaseAuthError(err));
+  }
+}
+
+/**
+ * Email & Password Registration (works natively inside Android APK WebView and all browsers).
+ */
+export async function registerWithEmailAccount(email: string, password: string): Promise<User> {
+  try {
+    const result = await createUserWithEmailAndPassword(auth, email.trim(), password);
+    await syncUserProfile(result.user, 'gemini-3.5-flash-lite', true).catch(() => {});
+    return result.user;
+  } catch (err) {
+    throw new Error(formatFirebaseAuthError(err));
+  }
+}
+
+/**
+ * Explicit Google Workspace authorization requesting Drive, Picker, and Gmail scopes,
+ * caching the OAuth access token strictly in memory.
+ */
+export async function connectGoogleWorkspace(): Promise<{ user: User; accessToken: string } | null> {
+  if (isNativeCapacitorApp()) {
+    throw new Error(
+      'Google Workspace OAuth popups require opening the deployed web app in Chrome or a desktop browser.',
+    );
+  }
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  for (const scope of WORKSPACE_SCOPES) {
     provider.addScope(scope);
   }
-  const result = await signInWithPopup(auth, provider);
-  const credential = GoogleAuthProvider.credentialFromResult(result);
-  if (!credential?.accessToken) {
-    throw new Error('Google Drive authorization succeeded, but no OAuth access token was returned.');
+  try {
+    const result = await signInWithPopup(auth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) {
+      throw new Error('Google Workspace authorization succeeded, but no OAuth access token was returned.');
+    }
+    cachedWorkspaceAccessToken = credential.accessToken;
+    return { user: result.user, accessToken: cachedWorkspaceAccessToken };
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment') {
+      await signInWithRedirect(auth, provider);
+      return null;
+    }
+    throw new Error(formatFirebaseAuthError(err));
   }
-  cachedDriveAccessToken = credential.accessToken;
-  return { user: result.user, accessToken: cachedDriveAccessToken };
 }
 
-export function getDriveAccessToken(): string | null {
-  return cachedDriveAccessToken;
+export const connectGoogleDrive = connectGoogleWorkspace;
+
+export function getWorkspaceAccessToken(): string | null {
+  return cachedWorkspaceAccessToken;
 }
 
-export function disconnectGoogleDrive(): void {
-  cachedDriveAccessToken = null;
+export const getDriveAccessToken = getWorkspaceAccessToken;
+
+export function disconnectGoogleWorkspace(): void {
+  cachedWorkspaceAccessToken = null;
 }
+
+export const disconnectGoogleDrive = disconnectGoogleWorkspace;
 
 export async function signOutAccount(): Promise<void> {
-  cachedDriveAccessToken = null;
+  cachedWorkspaceAccessToken = null;
   await signOut(auth);
 }
 
