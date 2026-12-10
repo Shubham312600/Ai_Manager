@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import Prism from 'prismjs';
-import 'prismjs/components/prism-markup';
+import { Prism } from '../utils/prismSetup';
 import {
   AlertCircle,
   CheckCircle2,
@@ -151,6 +150,7 @@ export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
 
   const highlightedXml = useMemo(() => {
     if (!showSyntaxHighlight || !activeLayoutXml || activeLayoutXml.length > 120_000) return null;
+    if (!Prism.languages.markup) return null;
     try {
       return Prism.highlight(activeLayoutXml, Prism.languages.markup, 'markup');
     } catch {

@@ -1,22 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import Prism from 'prismjs';
-import 'prismjs/components/prism-typescript';
-import 'prismjs/components/prism-javascript';
-import 'prismjs/components/prism-css';
-import 'prismjs/components/prism-json';
-import 'prismjs/components/prism-python';
-import 'prismjs/components/prism-kotlin';
-import 'prismjs/components/prism-java';
-import 'prismjs/components/prism-bash';
-import 'prismjs/components/prism-sql';
-import 'prismjs/components/prism-yaml';
-import 'prismjs/components/prism-markdown';
-import 'prismjs/components/prism-c';
-import 'prismjs/components/prism-cpp';
-import 'prismjs/components/prism-rust';
-import 'prismjs/components/prism-go';
-import 'prismjs/components/prism-csharp';
-import 'prismjs/components/prism-dart';
+import { Prism, ensurePrismLanguagesLoaded } from '../utils/prismSetup';
 import {
   Binary,
   Code2,
@@ -190,6 +173,18 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   );
   const fullRegistry = useMemo(() => mergeRuntimesWithRegistry(runtimes), [runtimes]);
 
+  const [prismReady, setPrismReady] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    ensurePrismLanguagesLoaded().then(() => {
+      if (active) setPrismReady(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const highlightedHtml = useMemo(() => {
     if (!activeTab || !activeLang || !activeLang.syntaxHighlighting) return null;
     if (activeTab.content.length > 200_000) return null;
@@ -200,7 +195,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
     } catch {
       return null;
     }
-  }, [activeTab, activeLang]);
+  }, [activeTab, activeLang, prismReady]);
 
   const updateActiveContent = (nextContent: string) => {
     if (!activeTab) return;

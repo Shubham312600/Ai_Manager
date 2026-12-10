@@ -48,7 +48,7 @@ export default defineConfig({
             },
             {
               name: 'vendor-ui',
-              test: /[\\/]node_modules[\\/](lucide-react|prismjs|@capacitor)[\\/]/,
+              test: /[\\/]node_modules[\\/](lucide-react|@capacitor)[\\/]/,
               priority: 20,
             },
           ],

@@ -1,5 +1,89 @@
 [
   {
+    "id": "cp_1796924731108_f35ecc",
+    "label": "Before: Test patch",
+    "description": "Auto-checkpoint prior to applying patch patch_1796924731105_201d27",
+    "createdAt": "2026-12-10T17:45:31.114Z",
+    "files": [
+      "MainActivity.kt",
+      "_conflict_test.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1628
+  },
+  {
+    "id": "cp_1796924730405_badc8b",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T17:45:30.415Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
+    "id": "cp_1796924625325_33a7ac",
+    "label": "Before: Test patch",
+    "description": "Auto-checkpoint prior to applying patch patch_1796924625322_501a81",
+    "createdAt": "2026-12-10T17:43:45.331Z",
+    "files": [
+      "MainActivity.kt",
+      "_conflict_test.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1628
+  },
+  {
+    "id": "cp_1796924624515_c8254d",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T17:43:44.535Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
+    "id": "cp_1796924506307_89fccb",
+    "label": "Before: Test patch",
+    "description": "Auto-checkpoint prior to applying patch patch_1796924506304_f56e5e",
+    "createdAt": "2026-12-10T17:41:46.312Z",
+    "files": [
+      "MainActivity.kt",
+      "_conflict_test.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1628
+  },
+  {
+    "id": "cp_1796924505522_8cf143",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T17:41:45.535Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
     "id": "cp_1796922953989_712245",
     "label": "Before: Test patch",
     "description": "Auto-checkpoint prior to applying patch patch_1796922953981_068189",
