@@ -9,14 +9,14 @@ import {
   readTextFile,
   searchWorkspace,
   writeTextFile,
-} from './workspaceFs';
+} from './workspaceFs.ts';
 import {
   detectHostRuntimes,
   executeWorkspaceFile,
   inspectProjectBuildCapabilities,
   runConfinedTerminalCommand,
-} from './executionEngine';
-import { analyzeApkFile, listWorkspaceApks, traceLayoutElementToCode } from './apkEngine';
+} from './executionEngine.ts';
+import { analyzeApkFile, listWorkspaceApks, traceLayoutElementToCode } from './apkEngine.ts';
 import type {
   AgentToolCallLog,
   AuditFinding,

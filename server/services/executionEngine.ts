@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { WORKSPACE_ROOT, resolveSafePath, toRelativeWorkspacePath } from './workspaceFs';
+import { WORKSPACE_ROOT, resolveSafePath, toRelativeWorkspacePath } from './workspaceFs.ts';
 import type { DetectedRuntime, ExecutionResult } from '../../src/types/workstation';
 
 const execFileAsync = promisify(execFile);

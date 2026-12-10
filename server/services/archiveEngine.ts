@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { unzipSync, zipSync, type Zippable } from 'fflate';
-import { resolveSafePath, toRelativeWorkspacePath } from './workspaceFs';
+import { resolveSafePath, toRelativeWorkspacePath } from './workspaceFs.ts';
 import type { ArchiveEntryInfo, ArchiveInspection } from '../../src/types/workstation';
 
 const MAX_ARCHIVE_ENTRIES = 2000;

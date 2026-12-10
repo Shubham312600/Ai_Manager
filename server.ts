@@ -27,27 +27,27 @@ import {
   searchWorkspace,
   toRelativeWorkspacePath,
   writeTextFile,
-} from './server/services/workspaceFs';
+} from './server/services/workspaceFs.ts';
 import {
   ARCHIVE_FORMAT_SUPPORT,
   createZipArchive,
   extractArchive,
   inspectArchive,
-} from './server/services/archiveEngine';
+} from './server/services/archiveEngine.ts';
 import {
   analyzeApkFile,
   ensureSampleApkExists,
   listWorkspaceApks,
   repackageAndSignApk,
   traceLayoutElementToCode,
-} from './server/services/apkEngine';
+} from './server/services/apkEngine.ts';
 import {
   detectHostRuntimes,
   executeWorkspaceFile,
   getExecutionHistory,
   inspectProjectBuildCapabilities,
   runConfinedTerminalCommand,
-} from './server/services/executionEngine';
+} from './server/services/executionEngine.ts';
 import {
   buildProjectIndex,
   checkModelAvailability,
@@ -61,7 +61,7 @@ import {
   runGeminiAgentTurn,
   runStructuredProjectAudit,
   setSelectedModel,
-} from './server/services/geminiAgent';
+} from './server/services/geminiAgent.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();

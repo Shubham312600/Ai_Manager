@@ -17,6 +17,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-android-apk:
     name: Build Android APK & Publish Release
@@ -25,6 +29,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Node.js 24
         uses: actions/setup-node@v4
@@ -92,6 +98,7 @@ jobs:
       - name: Install Node dependencies
         shell: bash
         run: |
+          set -euo pipefail
           if [ -f package-lock.json ]; then
             npm ci --no-audit --no-fund || npm install --no-audit --no-fund --legacy-peer-deps
           else
@@ -101,6 +108,9 @@ jobs:
       - name: Type-check & lint web application
         run: npm run lint
 
+      - name: Run unit tests
+        run: npm test
+
       - name: Build production web bundle
         env:
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
@@ -109,6 +119,7 @@ jobs:
       - name: Prepare & Sync Capacitor Android project
         shell: bash
         run: |
+          set -euo pipefail
           if [ ! -d android ]; then
             npx cap add android
           fi
@@ -121,15 +132,22 @@ jobs:
         id: meta
         shell: bash
         run: |
+          set -euo pipefail
           PKG_VERSION=$(node -p "require('./package.json').version || '1.0.0'")
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
+            IS_TAG_PUSH="true"
           elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
             TAG="${{ github.event.inputs.release_tag }}"
+            IS_TAG_PUSH="false"
           else
             TAG="v${PKG_VERSION}-build.${GITHUB_RUN_NUMBER}"
+            IS_TAG_PUSH="false"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "is_tag_push=${IS_TAG_PUSH}" >> "$GITHUB_OUTPUT"
           if [[ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" && -n "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" && -n "${{ secrets.ANDROID_KEY_ALIAS }}" && -n "${{ secrets.ANDROID_KEY_PASSWORD }}" ]]; then
             echo "signed_release=true" >> "$GITHUB_OUTPUT"
           else
@@ -150,6 +168,8 @@ jobs:
           trap 'rm -f app/release.keystore' EXIT
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > app/release.keystore
           ./gradlew assembleRelease --no-daemon --stacktrace \
+            -PAPP_VERSION_CODE="${{ steps.meta.outputs.version_code }}" \
+            -PAPP_VERSION_NAME="${{ steps.meta.outputs.version_name }}" \
             -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
             -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
             -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
@@ -159,7 +179,11 @@ jobs:
         if: steps.meta.outputs.signed_release != 'true'
         working-directory: android
         shell: bash
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+        run: |
+          set -euo pipefail
+          ./gradlew assembleDebug --no-daemon --stacktrace \
+            -PAPP_VERSION_CODE="${{ steps.meta.outputs.version_code }}" \
+            -PAPP_VERSION_NAME="${{ steps.meta.outputs.version_name }}"
 
       - name: Package APK & SHA-256 checksum
         id: pkg
@@ -184,8 +208,10 @@ jobs:
           fi
           cp "$SRC_APK" "release-artifacts/${OUT_NAME}"
           (cd release-artifacts && sha256sum "${OUT_NAME}" > SHA256SUMS.txt)
+          SHA256_VAL=$(awk '{print $1}' release-artifacts/SHA256SUMS.txt)
           echo "apk_path=release-artifacts/${OUT_NAME}" >> "$GITHUB_OUTPUT"
           echo "apk_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${SHA256_VAL}" >> "$GITHUB_OUTPUT"
           ls -lh release-artifacts/
 
       - name: Upload APK build artifact
@@ -197,21 +223,87 @@ jobs:
             release-artifacts/SHA256SUMS.txt
 
       - name: Publish APK to GitHub Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          name: AI Manager ${{ steps.meta.outputs.tag }}
-          generate_release_notes: true
-          make_latest: true
-          body: |
-            ### AI Manager — Android APK Build (${{ steps.meta.outputs.tag }})
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_TAG_PUSH: ${{ steps.meta.outputs.is_tag_push }}
+          APK_PATH: ${{ steps.pkg.outputs.apk_path }}
+          APK_NAME: ${{ steps.pkg.outputs.apk_name }}
+          APK_SHA256: ${{ steps.pkg.outputs.apk_sha256 }}
+          SIGNED_RELEASE: ${{ steps.meta.outputs.signed_release }}
+        run: |
+          set -euo pipefail
 
-            Download **`${{ steps.pkg.outputs.apk_name }}`** below to install AI Manager on Android.
+          if [[ ! -f "$APK_PATH" || ! -f "release-artifacts/SHA256SUMS.txt" ]]; then
+            echo "Error: Release assets missing in release-artifacts/"
+            ls -la release-artifacts/ || true
+            exit 1
+          fi
 
-            - **Verify integrity:** Check `SHA256SUMS.txt` attached to this release.
-            - **Connect to your backend server:** Open **Settings → Backend Server URL** inside the app to connect the Android APK to your deployed AI Manager server (optional; defaults to same-origin when opened in a browser).
-            - **Theme support:** Switch between **Dark**, **Light**, and **System** themes anytime from the top bar or Settings.
-          files: |
-            ${{ steps.pkg.outputs.apk_path }}
-            release-artifacts/SHA256SUMS.txt
+          BUILD_VARIANT="Installable Debug APK"
+          if [[ "$SIGNED_RELEASE" == "true" ]]; then
+            BUILD_VARIANT="Signed Release APK"
+          fi
+
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+
+          cat > release-artifacts/RELEASE_NOTES.md <<EOF
+          ### AI Manager — Android APK Build (${TAG})
+
+          Download **\`${APK_NAME}\`** below to install AI Manager on Android.
+
+          - **Build variant:** ${BUILD_VARIANT}
+          - **Commit:** \`${SHORT_SHA}\`
+          - **SHA-256:** \`${APK_SHA256}\` (also attached in \`SHA256SUMS.txt\`)
+          - **Connect to your backend server:** Open **Settings → Backend Server URL** inside the app to connect the Android APK to your deployed AI Manager server (optional; defaults to same-origin when opened in a browser).
+          - **Theme support:** Switch between **Dark**, **Light**, and **System** themes anytime from the top bar or Settings.
+          EOF
+
+          # Ensure the Git tag ref exists on GitHub before invoking the Releases API
+          # (prevents GitHub API 500 errors when creating a release for an unpushed tag)
+          if [[ "$IS_TAG_PUSH" != "true" ]]; then
+            git tag -f "$TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/${TAG}" --force
+          fi
+
+          publish_release() {
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "Release ${TAG} already exists; updating notes and assets..."
+              gh release edit "$TAG" \
+                --title "AI Manager ${TAG}" \
+                --notes-file release-artifacts/RELEASE_NOTES.md \
+                --latest
+              gh release upload "$TAG" \
+                "$APK_PATH" \
+                release-artifacts/SHA256SUMS.txt \
+                --clobber
+            else
+              echo "Creating GitHub Release ${TAG}..."
+              gh release create "$TAG" \
+                "$APK_PATH" \
+                release-artifacts/SHA256SUMS.txt \
+                --target "$GITHUB_SHA" \
+                --title "AI Manager ${TAG}" \
+                --notes-file release-artifacts/RELEASE_NOTES.md \
+                --latest
+            fi
+          }
+
+          MAX_ATTEMPTS=4
+          DELAY=5
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            if publish_release; then
+              echo "Successfully published GitHub Release ${TAG}."
+              exit 0
+            fi
+            if [[ "$attempt" -lt "$MAX_ATTEMPTS" ]]; then
+              echo "Attempt ${attempt}/${MAX_ATTEMPTS} failed. Retrying in ${DELAY}s..."
+              sleep "$DELAY"
+              DELAY=$((DELAY * 2))
+            fi
+          done
+
+          echo "Error: Failed to publish GitHub Release ${TAG} after ${MAX_ATTEMPTS} attempts."
+          echo "Note: Verify Settings -> Actions -> General -> Workflow permissions allows Read and write permissions."
+          exit 1

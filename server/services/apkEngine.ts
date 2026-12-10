@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { unzipSync, zipSync, type Zippable } from 'fflate';
-import { APKS_DIR, WORKING_COPIES_DIR, ensureWorkspaceInitialized, resolveSafePath, toRelativeWorkspacePath } from './workspaceFs';
+import { APKS_DIR, WORKING_COPIES_DIR, ensureWorkspaceInitialized, resolveSafePath, toRelativeWorkspacePath } from './workspaceFs.ts';
 import type {
   ApkAnalysisReport,
   ApkCertificateInfo,
