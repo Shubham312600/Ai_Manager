@@ -1,19 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  AlertCircle,
-  Code2,
-  Crosshair,
-  FileCode2,
   KeyRound,
-  Layers,
-  Package,
-  ShieldAlert,
-  Smartphone,
-  Sparkles,
   Upload,
 } from 'lucide-react';
-import type { ApkAnalysisReport, ApkLayoutNode, TapToCodeTrace } from '../types/workstation';
+import type { ApkAnalysisReport } from '../types/workstation';
 import { api, formatBytes } from '../services/api';
+import { ApkExplorerLiveView } from './ApkExplorerLiveView';
 
 interface ApkStudioViewProps {
   mode: 'workshop' | 'explorer';
@@ -44,13 +36,6 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
   const [dexCodeFormat, setDexCodeFormat] = useState<'smali' | 'pseudo-java'>('smali');
   const [dexSearch, setDexSearch] = useState('');
 
-  // Explorer 3-panel state
-  const [activeLayoutIdx, setActiveLayoutIdx] = useState(0);
-  const [selectedNode, setSelectedNode] = useState<ApkLayoutNode | null>(null);
-  const [trace, setTrace] = useState<TapToCodeTrace | null>(null);
-  const [tracing, setTracing] = useState(false);
-  const [panelBTab, setPanelBTab] = useState<'layout' | 'smali' | 'pseudo-java' | 'arsc'>('layout');
-
   // Repackage / Dev Signing state
   const [modEntryPath, setModEntryPath] = useState('assets/config.json');
   const [modEntryContent, setModEntryContent] = useState('{\n  "environment": "rebuilt-dev",\n  "debugTrace": true\n}');
@@ -61,6 +46,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
     size: number;
     signedWith: string;
     originalPreserved: string;
+    compiledEntries?: string[];
     warnings: string[];
   } | null>(null);
 
@@ -78,12 +64,9 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
   const inspectApk = useCallback(
     async (apkPath: string) => {
       setLoading(true);
-      setTrace(null);
-      setSelectedNode(null);
       try {
         const res = await api.analyzeApk(apkPath);
         setReport(res.report);
-        setActiveLayoutIdx(0);
         const firstClass = res.report.dexFiles[0]?.classes[0]?.className ?? null;
         setSelectedDexClass(firstClass);
       } catch (err) {
@@ -107,8 +90,6 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
     try {
       const res = await api.uploadApk(file);
       setReport(res.report);
-      setTrace(null);
-      setSelectedNode(null);
       await loadApks();
       onWorkspaceMutated?.();
       onNotify(`Imported and analyzed ${file.name}`);
@@ -116,25 +97,6 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
       onNotify(err instanceof Error ? err.message : 'APK upload failed', 'error');
     } finally {
       setLoading(false);
-    }
-  };
-
-  const handleTraceNode = async (node: ApkLayoutNode) => {
-    if (!report) return;
-    const screen = report.layouts[activeLayoutIdx];
-    if (!screen) return;
-    setSelectedNode(node);
-    setTracing(true);
-    try {
-      const res = await api.traceApkElement(report.id, screen.layoutFile, node.id);
-      setTrace(res.trace);
-      if (res.trace.candidates.length > 0) {
-        setPanelBTab('smali');
-      }
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Tap-to-Code trace failed', 'error');
-    } finally {
-      setTracing(false);
     }
   };
 
@@ -154,86 +116,6 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Repackaging failed', 'error');
     }
-  };
-
-  const activeScreen = report?.layouts[activeLayoutIdx] ?? null;
-
-  const renderInteractiveNode = (node: ApkLayoutNode): React.ReactNode => {
-    const isSelected = selectedNode?.id === node.id;
-    const isContainer = /Layout|ScrollView|CardView/i.test(node.viewClass);
-
-    if (isContainer) {
-      return (
-        <div
-          key={node.id}
-          className={`space-y-3 p-3 rounded-lg border transition-colors ${
-            isSelected ? 'border-cyan-400 bg-cyan-500/8' : 'border-slate-700/70 bg-subtle'
-          }`}
-        >
-          <button
-            type="button"
-            onClick={() => setSelectedNode(node)}
-            className="text-[10px] font-mono text-slate-400 hover:text-cyan-300 block"
-          >
-            {node.viewClass} {node.resourceId ? `· ${node.resourceId}` : ''}
-          </button>
-          {node.children.map((child) => renderInteractiveNode(child))}
-        </div>
-      );
-    }
-
-    if (node.viewClass.includes('Button')) {
-      return (
-        <button
-          key={node.id}
-          type="button"
-          onClick={() => handleTraceNode(node)}
-          className={`w-full px-3.5 py-2.5 rounded-lg text-left text-xs font-medium transition-all border ${
-            isSelected
-              ? 'bg-cyan-500/20 border-cyan-400 text-cyan-100 ring-2 ring-cyan-400/40'
-              : 'bg-elevated border-slate-700/80 text-slate-100 hover:border-cyan-500/60'
-          }`}
-        >
-          <span className="block font-semibold">{node.text || node.resourceId || 'Button'}</span>
-          <span className="block text-[10px] font-mono text-slate-400 mt-0.5">
-            {node.viewClass} · {node.resourceId ?? node.id}
-          </span>
-        </button>
-      );
-    }
-
-    if (node.viewClass.includes('EditText')) {
-      return (
-        <button
-          key={node.id}
-          type="button"
-          onClick={() => handleTraceNode(node)}
-          className={`w-full px-3 py-2 rounded-lg text-left text-xs font-mono border transition-colors ${
-            isSelected
-              ? 'bg-cyan-500/15 border-cyan-400 text-cyan-100'
-              : 'bg-canvas border-slate-700 text-slate-400 hover:border-cyan-500/50'
-          }`}
-        >
-          {node.hint || node.text || 'Text Input'}
-        </button>
-      );
-    }
-
-    return (
-      <button
-        key={node.id}
-        type="button"
-        onClick={() => handleTraceNode(node)}
-        className={`w-full px-2.5 py-2 rounded-md text-left border transition-colors ${
-          isSelected
-            ? 'bg-cyan-500/15 border-cyan-400 text-cyan-100'
-            : 'border-transparent hover:border-slate-700 text-slate-200'
-        }`}
-      >
-        <span className="block text-sm font-semibold">{node.text || node.viewClass}</span>
-        <span className="block text-[10px] font-mono text-slate-500">{node.resourceId ?? node.viewClass}</span>
-      </button>
-    );
   };
 
   return (
@@ -256,7 +138,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
             aria-label="Select imported APK"
             value={report?.originalPath ?? ''}
             onChange={(e) => inspectApk(e.target.value)}
-            className="px-3 py-1.5 rounded-lg bg-panel border border-slate-800 text-xs font-mono text-slate-200"
+            className="px-3 py-1.5 rounded-lg bg-panel border border-slate-800 text-xs font-mono text-slate-200 w-full sm:w-auto max-w-full sm:max-w-[300px] min-w-0 truncate"
           >
             {apkList.map((a) => (
               <option key={a.path} value={a.path}>
@@ -284,7 +166,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
             <button
               type="button"
               onClick={() => onModeSwitch('workshop')}
-              className={`px-3 py-1 rounded-md text-xs font-medium ${
+              className={`px-3 py-1 rounded-md text-xs font-medium whitespace-nowrap ${
                 mode === 'workshop' ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -293,11 +175,11 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
             <button
               type="button"
               onClick={() => onModeSwitch('explorer')}
-              className={`px-3 py-1 rounded-md text-xs font-medium ${
+              className={`px-3 py-1 rounded-md text-xs font-medium whitespace-nowrap ${
                 mode === 'explorer' ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              3-Panel Tap-to-Code
+              Live Preview &amp; Code
             </button>
           </div>
         </div>
@@ -633,263 +515,22 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
       )}
 
       {/* ==================================================================== */}
-      {/* THREE-PANEL INTERACTIVE APK EXPLORER & TAP-TO-CODE STUDIO            */}
+      {/* THREE-PANEL LIVE PREVIEW, CODE EDITOR & TAP-TO-CODE STUDIO           */}
       {/* ==================================================================== */}
       {!loading && report && mode === 'explorer' && (
-        <div className="space-y-4">
-          <div className="bg-panel border border-slate-800 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 text-slate-300">
-              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
-              <span>
-                Interactive Layout Renderer parses real binary AXML layouts from <span className="font-mono text-cyan-300">{report.fileName}</span>. Native Android OS execution &amp; Logcat require an external ADB/emulator bridge (Not Connected).
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              {report.layouts.map((scr, idx) => (
-                <button
-                  key={scr.layoutFile}
-                  type="button"
-                  onClick={() => {
-                    setActiveLayoutIdx(idx);
-                    setSelectedNode(null);
-                    setTrace(null);
-                  }}
-                  className={`px-2.5 py-1 rounded text-xs font-mono ${
-                    activeLayoutIdx === idx ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {scr.screenName}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* 3-Panel Grid */}
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
-            {/* Panel A: Interactive Decoded APK Screen */}
-            <section className="xl:col-span-4 bg-panel border border-slate-800 rounded-xl flex flex-col overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between bg-subtle">
-                <div className="flex items-center gap-2">
-                  <Smartphone className="w-4 h-4 text-cyan-400" />
-                  <h2 className="text-xs font-semibold text-slate-100">Panel A · Decoded Layout Viewport</h2>
-                </div>
-                <span className="text-[11px] font-mono text-slate-400">{activeScreen?.screenName ?? 'No layouts'}</span>
-              </div>
-
-              <div className="p-4 flex-1 flex flex-col items-center justify-start gap-4">
-                {activeScreen ? (
-                  <div className="w-full max-w-[330px] bg-canvas border-2 border-slate-700/80 rounded-2xl p-3 space-y-3">
-                    <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 px-1 border-b border-slate-800 pb-2">
-                      <span>{report.manifest.appLabel}</span>
-                      <span>{activeScreen.linkedActivity?.split('.').pop() || 'XML Layout'}</span>
-                    </div>
-                    {renderInteractiveNode(activeScreen.rootNode)}
-                  </div>
-                ) : (
-                  <p className="text-xs text-slate-500 py-8">No decoded XML layouts found in this APK.</p>
-                )}
-
-                {selectedNode && (
-                  <div className="w-full bg-canvas border border-slate-800 rounded-lg p-3 space-y-2 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-100">Selected Element</span>
-                      <button
-                        type="button"
-                        onClick={() => handleTraceNode(selectedNode)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-cyan-500 text-slate-950 font-semibold text-[11px] hover:bg-cyan-400"
-                      >
-                        <Crosshair className="w-3 h-3" />
-                        Trace to Code
-                      </button>
-                    </div>
-                    <p className="font-mono text-slate-300">
-                      Class: {selectedNode.viewClass} · ID: {selectedNode.resourceId ?? 'none'}
-                    </p>
-                    <p className="font-mono text-slate-400">
-                      onClick: {selectedNode.onClick ?? 'none'} · Bounds: {selectedNode.bounds.w}×{selectedNode.bounds.h}
-                    </p>
-                  </div>
-                )}
-              </div>
-            </section>
-
-            {/* Panel B: Code & Resource Explorer */}
-            <section className="xl:col-span-5 bg-panel border border-slate-800 rounded-xl flex flex-col overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-subtle">
-                <div className="flex items-center gap-2">
-                  <Code2 className="w-4 h-4 text-cyan-400" />
-                  <h2 className="text-xs font-semibold text-slate-100">Panel B · Code &amp; Resource Trace</h2>
-                </div>
-                <div className="flex items-center gap-1 text-[11px]">
-                  {[
-                    { id: 'layout', label: 'Layout XML' },
-                    { id: 'smali', label: 'Smali' },
-                    { id: 'pseudo-java', label: 'Pseudo-Java' },
-                    { id: 'arsc', label: 'ARSC' },
-                  ].map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => setPanelBTab(t.id as typeof panelBTab)}
-                      className={`px-2 py-1 rounded ${
-                        panelBTab === t.id ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {t.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="p-4 flex-1 overflow-y-auto space-y-4 max-h-[600px]">
-                {/* Trace Chain Visualization */}
-                {tracing ? (
-                  <p className="text-xs text-cyan-300">Tracing element across AXML, ARSC, and DEX tables...</p>
-                ) : trace ? (
-                  <div className="space-y-3">
-                    <p className="text-[11px] font-medium text-slate-400">Evidence-Backed Trace Chain</p>
-                    <div className="space-y-1.5">
-                      {trace.chain.map((step, i) => (
-                        <div
-                          key={step.stage}
-                          className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-canvas border border-slate-800 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <span className="text-slate-500 font-mono mr-2">{i + 1}. {step.stage}:</span>
-                            <span className="font-mono text-slate-100">{step.label}</span>
-                            <span className="block text-[11px] text-slate-400 font-mono truncate">{step.detail}</span>
-                          </div>
-                          <span
-                            className={`text-[11px] font-mono shrink-0 ${
-                              step.status === 'verified'
-                                ? 'text-emerald-400'
-                                : step.status === 'candidate'
-                                  ? 'text-cyan-400'
-                                  : 'text-amber-400'
-                            }`}
-                          >
-                            {step.status}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="p-4 rounded-lg bg-canvas border border-slate-800 text-xs text-slate-400">
-                    Click any button or view in <strong>Panel A</strong> to trace it to its decoded layout XML, ARSC resource ID, and candidate DEX class/method.
-                  </div>
-                )}
-
-                {/* Reconstructed Code / XML Viewer */}
-                <div className="bg-canvas border border-slate-800 rounded-lg overflow-hidden">
-                  <div className="px-3 py-2 border-b border-slate-800 text-[11px] font-mono text-slate-400 flex items-center justify-between">
-                    <span>
-                      {panelBTab === 'layout'
-                        ? activeScreen?.layoutFile
-                        : panelBTab === 'smali'
-                          ? `Reconstructed Smali · ${trace?.candidates[0]?.className ?? 'Select element'}`
-                          : panelBTab === 'pseudo-java'
-                            ? `Reconstructed Pseudo-Java (NOT original source)`
-                            : 'Matched ARSC Resource Entries'}
-                    </span>
-                    {trace?.layoutXmlLine && panelBTab === 'layout' && (
-                      <span className="text-cyan-400">Line {trace.layoutXmlLine}</span>
-                    )}
-                  </div>
-                  <pre className="p-3 text-[11px] font-mono text-slate-200 overflow-x-auto leading-5 max-h-[300px]">
-                    {panelBTab === 'layout' && (activeScreen?.rawXml ?? 'No layout selected')}
-                    {panelBTab === 'smali' &&
-                      (trace?.candidates[0]?.smaliSnippet ??
-                        'Click a UI button in Panel A to inspect its traced DEX/Smali representation.')}
-                    {panelBTab === 'pseudo-java' &&
-                      (trace?.candidates[0]?.pseudoJavaSnippet ??
-                        'Click a UI button in Panel A to view its reconstructed structural class skeleton.')}
-                    {panelBTab === 'arsc' &&
-                      (trace?.referencedResources.length
-                        ? trace.referencedResources.map((r) => `${r.idHex}  @${r.type}/${r.name} = "${r.value}"`).join('\n')
-                        : 'No directly matched ARSC entries for the current selection.')}
-                  </pre>
-                </div>
-              </div>
-            </section>
-
-            {/* Panel C: AI Debugger & Evidence Report */}
-            <section className="xl:col-span-3 bg-panel border border-slate-800 rounded-xl flex flex-col overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-800 flex items-center gap-2 bg-subtle">
-                <Sparkles className="w-4 h-4 text-cyan-400" />
-                <h2 className="text-xs font-semibold text-slate-100">Panel C · AI Debugger &amp; Evidence</h2>
-              </div>
-              <div className="p-4 flex-1 space-y-4 text-xs overflow-y-auto">
-                {trace ? (
-                  <>
-                    <div className="space-y-2">
-                      <p className="font-medium text-slate-200">Candidate Implementations ({trace.candidates.length})</p>
-                      {trace.candidates.length === 0 ? (
-                        <p className="text-amber-300">No static DEX method matched with high evidence.</p>
-                      ) : (
-                        trace.candidates.map((cand) => (
-                          <div key={`${cand.className}.${cand.methodName}`} className="p-3 rounded-lg bg-canvas border border-slate-800 space-y-1.5">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-mono text-cyan-300 truncate">{cand.methodName}()</span>
-                              <span className="font-mono text-[11px] text-emerald-400">{cand.confidence}</span>
-                            </div>
-                            <p className="font-mono text-[11px] text-slate-400 truncate">{cand.className}</p>
-                            <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-slate-400 break-words">
-                              {cand.evidence.map((ev, idx) => (
-                                <li key={idx} className="break-all">
-                                  {ev}
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        ))
-                      )}
-                    </div>
-
-                    {trace.unresolvedRelationships.length > 0 && (
-                      <div className="p-3 rounded-lg bg-amber-950/20 border border-amber-500/30 space-y-1">
-                        <p className="font-medium text-amber-300 flex items-center gap-1.5">
-                          <ShieldAlert className="w-3.5 h-3.5" />
-                          Unresolved Relationships
-                        </p>
-                        {trace.unresolvedRelationships.map((u, i) => (
-                          <p key={i} className="text-[11px] text-amber-200/80">
-                            {u}
-                          </p>
-                        ))}
-                      </div>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onAskAiAboutTrace(
-                          `Analyze the traced Android UI element "${trace.selectedElement.text ?? trace.selectedElement.resourceId}" (${trace.selectedElement.viewClass}) in APK ${report.fileName} (${report.manifest.packageName}), layout ${trace.layoutFile}. Top DEX candidate: ${trace.candidates[0] ? `${trace.candidates[0].className}.${trace.candidates[0].methodName}` : 'Unresolved'}. Explain what this control likely triggers and any security or error-handling risks.`,
-                        )
-                      }
-                      className="w-full py-2 px-3 rounded-lg bg-cyan-500 text-slate-950 font-semibold hover:bg-cyan-400 transition-colors"
-                    >
-                      Ask Gemini to Explain &amp; Audit Trace
-                    </button>
-                  </>
-                ) : (
-                  <div className="space-y-3 text-slate-400">
-                    <p>Select any element in Panel A to inspect its evidence chain, candidate DEX methods, and launch a Gemini diagnosis.</p>
-                    <div className="p-3 rounded-lg bg-canvas border border-slate-800 space-y-1.5">
-                      <p className="text-slate-200 font-medium flex items-center gap-1.5">
-                        <Layers className="w-3.5 h-3.5 text-cyan-400" />
-                        Logcat &amp; Live Runtime Monitor
-                      </p>
-                      <p className="text-[11px] text-slate-500">
-                        Status: NOT CONNECTED. Connect an authorized Android emulator/device bridge to stream live Logcat crashes and replay taps.
-                      </p>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </section>
-          </div>
-        </div>
+        <ApkExplorerLiveView
+          report={report}
+          onAskAiAboutTrace={onAskAiAboutTrace}
+          onLoadApkPath={async (apkPath) => {
+            await loadApks();
+            await inspectApk(apkPath);
+          }}
+          onWorkspaceMutated={async () => {
+            await loadApks();
+            onWorkspaceMutated?.();
+          }}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

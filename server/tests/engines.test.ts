@@ -107,12 +107,27 @@ test('apkEngine builds, parses binary AXML/ARSC/DEX, traces UI button to DEX met
   assert.equal(trace.candidates[0].methodName, 'onRunSyncClicked');
   assert.equal(trace.candidates[0].confidence, 'High');
 
-  const rebuilt = await repackageAndSignApk(report.id, [
-    { entryPath: 'assets/config.json', content: JSON.stringify({ environment: 'verified-test' }) },
-  ]);
+  const editedLayoutXml = mainScreen!.rawXml.replace('Run Workspace Sync', 'Launch Live Sync v2');
+  const rebuilt = await repackageAndSignApk(
+    report.id,
+    [
+      { entryPath: 'assets/config.json', content: JSON.stringify({ environment: 'verified-test' }) },
+      { entryPath: mainScreen!.layoutFile, content: editedLayoutXml, encoding: 'axml' },
+    ],
+    'aimanager-dev-key',
+    { 'string/app_name': 'FieldOps Rebuilt' },
+  );
   assert.ok(rebuilt.size > 500);
   assert.equal(rebuilt.originalPreserved, report.originalPath);
+  assert.ok(rebuilt.compiledEntries.some((e) => e.includes('Binary AXML')));
+
+  const reanalyzed = await analyzeApkFile(rebuilt.outputPath);
+  const rebuiltMain = reanalyzed.layouts.find((l) => l.screenName === 'activity_main');
+  assert.ok(rebuiltMain);
+  assert.ok(rebuiltMain!.rawXml.includes('Launch Live Sync v2'));
+  assert.ok(reanalyzed.resources.some((r) => r.name === 'app_name' && r.value === 'FieldOps Rebuilt'));
   await deleteToRecycleBin(rebuilt.outputPath, true);
+  await deleteToRecycleBin(reanalyzed.workingCopyPath, true);
 });
 
 test('executionEngine detects Node.js, executes real JS script, and blocks shell metacharacters', async () => {

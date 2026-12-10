@@ -473,12 +473,18 @@ app.post('/api/apk/trace', (req, res) => {
 
 app.post('/api/apk/repackage', async (req, res) => {
   try {
-    const { apkId, modifications, signerAlias } = req.body as {
+    const { apkId, modifications, signerAlias, resourceOverrides } = req.body as {
       apkId?: string;
-      modifications?: { entryPath: string; content: string }[];
+      modifications?: { entryPath: string; content: string; encoding?: 'utf8' | 'axml' }[];
       signerAlias?: string;
+      resourceOverrides?: Record<string, string>;
     };
-    const result = await repackageAndSignApk(apkId ?? '', modifications ?? [], signerAlias || 'aimanager-dev-key');
+    const result = await repackageAndSignApk(
+      apkId ?? '',
+      modifications ?? [],
+      signerAlias || 'aimanager-dev-key',
+      resourceOverrides,
+    );
     res.json(result);
   } catch (err) {
     handleApiError(res, err);

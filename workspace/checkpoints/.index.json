@@ -1,5 +1,33 @@
 [
   {
+    "id": "cp_1796917700989_e780c8",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T15:48:21.017Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
+    "id": "cp_1796917564141_588750",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T15:46:04.158Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
     "id": "cp_1796916831855_02d32c",
     "label": "Unit Test Snapshot",
     "description": "Before edit",

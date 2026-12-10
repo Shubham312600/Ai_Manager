@@ -1,0 +1,757 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import Prism from 'prismjs';
+import 'prismjs/components/prism-markup';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Code2,
+  GitCompare,
+  Layers,
+  Plus,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  Sparkles,
+} from 'lucide-react';
+import type { ApkAnalysisReport, ApkLayoutNode, TapToCodeTrace } from '../types/workstation';
+import { api, formatBytes } from '../services/api';
+import {
+  computeSimpleLineDiff,
+  findNodeLineInXml,
+  insertWidgetIntoLayoutXml,
+  parseAndroidLayoutXml,
+  updateNodeAttributeInXml,
+  type QuickWidgetKind,
+} from '../utils/apkLivePreview';
+import { ApkLivePreviewPane } from './ApkLivePreviewPane';
+
+interface ApkExplorerLiveViewProps {
+  report: ApkAnalysisReport;
+  onAskAiAboutTrace: (prompt: string) => void;
+  onLoadApkPath: (apkPath: string) => void;
+  onWorkspaceMutated?: () => void;
+  onNotify: (msg: string, tone?: 'info' | 'error') => void;
+}
+
+interface RebuildSummary {
+  outputPath: string;
+  sha256: string;
+  size: number;
+  signedWith: string;
+  originalPreserved: string;
+  compiledEntries: string[];
+  warnings: string[];
+}
+
+function findNodeInTree(node: ApkLayoutNode | null, id: string | null): ApkLayoutNode | null {
+  if (!node || !id) return null;
+  if (node.id === id) return node;
+  for (const child of node.children) {
+    const found = findNodeInTree(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
+  report,
+  onAskAiAboutTrace,
+  onLoadApkPath,
+  onWorkspaceMutated,
+  onNotify,
+}) => {
+  const [activeLayoutIdx, setActiveLayoutIdx] = useState(0);
+  const [panelBTab, setPanelBTab] = useState<'layout' | 'arsc' | 'manifest' | 'smali' | 'pseudo-java' | 'diff'>('layout');
+  const [showSyntaxHighlight, setShowSyntaxHighlight] = useState(false);
+
+  // Live editable drafts scoped to current APK report ID
+  const [layoutDrafts, setLayoutDrafts] = useState<Record<string, string>>({});
+  const [manifestDraft, setManifestDraft] = useState<string>(report.manifest.rawDecodedXml);
+  const [resourceOverrides, setResourceOverrides] = useState<Record<string, string>>({});
+  const [arscSearch, setArscSearch] = useState('');
+
+  // Selection & Tap-to-Code trace
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [trace, setTrace] = useState<TapToCodeTrace | null>(null);
+  const [tracing, setTracing] = useState(false);
+  const [rebuilding, setRebuilding] = useState(false);
+  const [rebuildSummary, setRebuildSummary] = useState<RebuildSummary | null>(null);
+
+  // Cache last valid parsed layout tree per screen so malformed XML never blanks the preview
+  const lastValidTreeRef = useRef<Record<string, ApkLayoutNode>>({});
+
+  useEffect(() => {
+    setActiveLayoutIdx(0);
+    setLayoutDrafts({});
+    setManifestDraft(report.manifest.rawDecodedXml);
+    setResourceOverrides({});
+    setSelectedNodeId(null);
+    setTrace(null);
+    setRebuildSummary(null);
+    const initialCache: Record<string, ApkLayoutNode> = {};
+    for (const scr of report.layouts) {
+      initialCache[scr.layoutFile] = scr.rootNode;
+    }
+    lastValidTreeRef.current = initialCache;
+  }, [report]);
+
+  const activeScreen = report.layouts[activeLayoutIdx] ?? null;
+  const activeLayoutXml = activeScreen
+    ? (layoutDrafts[activeScreen.layoutFile] ?? activeScreen.rawXml)
+    : '';
+
+  // Live parse the edited XML + live ARSC string overrides on every keystroke
+  const parsedLive = useMemo(() => {
+    if (!activeScreen) {
+      return { rootNode: null, error: null, nodeCount: 0 };
+    }
+    const result = parseAndroidLayoutXml(activeLayoutXml, report.resources, resourceOverrides);
+    if (result.rootNode) {
+      lastValidTreeRef.current[activeScreen.layoutFile] = result.rootNode;
+    }
+    return result;
+  }, [activeScreen, activeLayoutXml, report.resources, resourceOverrides]);
+
+  const displayRootNode =
+    parsedLive.rootNode ??
+    (activeScreen ? lastValidTreeRef.current[activeScreen.layoutFile] ?? activeScreen.rootNode : null);
+
+  const selectedNode = useMemo(
+    () => findNodeInTree(displayRootNode, selectedNodeId),
+    [displayRootNode, selectedNodeId],
+  );
+
+  // Extract live app label from edited Manifest XML so editing android:label reflects instantly in preview
+  const liveAppLabel = useMemo(() => {
+    const match = manifestDraft.match(/<application[\s\S]*?android:label="([^"]+)"/);
+    return match?.[1] || report.manifest.appLabel;
+  }, [manifestDraft, report.manifest.appLabel]);
+
+  // Compute dirty changes across layouts, manifest, and ARSC
+  const modifiedLayoutEntries = useMemo(() => {
+    return report.layouts.filter((scr) => {
+      const draft = layoutDrafts[scr.layoutFile];
+      return draft !== undefined && draft !== scr.rawXml;
+    });
+  }, [report.layouts, layoutDrafts]);
+
+  const manifestModified = manifestDraft !== report.manifest.rawDecodedXml;
+  const resourceOverrideCount = Object.keys(resourceOverrides).length;
+  const totalChanges = modifiedLayoutEntries.length + (manifestModified ? 1 : 0) + resourceOverrideCount;
+
+  const activeXmlLineForSelected = useMemo(() => {
+    if (!selectedNodeId || !activeLayoutXml) return null;
+    return findNodeLineInXml(activeLayoutXml, selectedNodeId);
+  }, [selectedNodeId, activeLayoutXml]);
+
+  const activeDiff = useMemo(() => {
+    if (!activeScreen) return { items: [], added: 0, removed: 0 };
+    return computeSimpleLineDiff(activeScreen.rawXml, activeLayoutXml);
+  }, [activeScreen, activeLayoutXml]);
+
+  const highlightedXml = useMemo(() => {
+    if (!showSyntaxHighlight || !activeLayoutXml || activeLayoutXml.length > 120_000) return null;
+    try {
+      return Prism.highlight(activeLayoutXml, Prism.languages.markup, 'markup');
+    } catch {
+      return null;
+    }
+  }, [showSyntaxHighlight, activeLayoutXml]);
+
+  const handleSelectAndTraceNode = async (node: ApkLayoutNode) => {
+    if (!activeScreen) return;
+    setSelectedNodeId(node.id);
+    setTracing(true);
+    try {
+      const res = await api.traceApkElement(report.id, activeScreen.layoutFile, node.id);
+      setTrace(res.trace);
+    } catch {
+      // Newly inserted live nodes won't exist in original cached APK tree yet — clear stale trace cleanly
+      setTrace(null);
+    } finally {
+      setTracing(false);
+    }
+  };
+
+  const updateActiveLayoutXml = (nextXml: string) => {
+    if (!activeScreen) return;
+    setLayoutDrafts((prev) => ({ ...prev, [activeScreen.layoutFile]: nextXml }));
+  };
+
+  const handleUpdateNodeAttr = (nodeId: string, attrName: string, attrValue: string) => {
+    if (!activeScreen) return;
+    const updated = updateNodeAttributeInXml(activeLayoutXml, nodeId, attrName, attrValue);
+    updateActiveLayoutXml(updated);
+  };
+
+  const handleInsertWidget = (kind: QuickWidgetKind) => {
+    if (!activeScreen) return;
+    const nextXml = insertWidgetIntoLayoutXml(activeLayoutXml, kind, parsedLive.nodeCount + 1);
+    updateActiveLayoutXml(nextXml);
+    onNotify(`Inserted <${kind}> into ${activeScreen.screenName}.xml`);
+  };
+
+  const handleResetAll = () => {
+    setLayoutDrafts({});
+    setManifestDraft(report.manifest.rawDecodedXml);
+    setResourceOverrides({});
+    onNotify('Reset all live edits to original decoded APK state');
+  };
+
+  const handleRebuildWorkingCopy = async () => {
+    if (totalChanges === 0) {
+      onNotify('Make at least one live edit to Layout XML, Manifest, or ARSC strings before rebuilding.', 'error');
+      return;
+    }
+    if (parsedLive.error) {
+      onNotify(`Fix XML syntax error before rebuilding: ${parsedLive.error}`, 'error');
+      return;
+    }
+
+    const modifications: { entryPath: string; content: string; encoding?: 'utf8' | 'axml' }[] = [];
+    for (const scr of modifiedLayoutEntries) {
+      modifications.push({
+        entryPath: scr.layoutFile,
+        content: layoutDrafts[scr.layoutFile],
+        encoding: 'axml',
+      });
+    }
+    if (manifestModified) {
+      modifications.push({
+        entryPath: 'AndroidManifest.xml',
+        content: manifestDraft,
+        encoding: 'axml',
+      });
+    }
+
+    setRebuilding(true);
+    try {
+      const res = await api.repackageApk(
+        report.id,
+        modifications,
+        'aimanager-dev-key',
+        resourceOverrideCount > 0 ? resourceOverrides : undefined,
+      );
+      setRebuildSummary(res);
+      onWorkspaceMutated?.();
+      onNotify(`Rebuilt & signed working-copy APK (${res.compiledEntries.length} compiled entries)`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Working-copy APK rebuild failed', 'error');
+    } finally {
+      setRebuilding(false);
+    }
+  };
+
+  const xmlLines = activeLayoutXml.split('\n');
+
+  return (
+    <div className="space-y-4">
+      {/* Top Action & Screen Switcher Bar */}
+      <div className="bg-panel border border-slate-800 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <span className="text-xs font-medium text-slate-400">Screens</span>
+          <div className="flex flex-wrap items-center gap-1 p-0.5 bg-canvas border border-slate-800 rounded-lg">
+            {report.layouts.map((scr, idx) => {
+              const isDirty = layoutDrafts[scr.layoutFile] !== undefined && layoutDrafts[scr.layoutFile] !== scr.rawXml;
+              return (
+                <button
+                  key={scr.layoutFile}
+                  type="button"
+                  onClick={() => {
+                    setActiveLayoutIdx(idx);
+                    setSelectedNodeId(null);
+                    setTrace(null);
+                  }}
+                  className={`px-2.5 py-1 rounded-md text-xs font-mono whitespace-nowrap transition-colors ${
+                    activeLayoutIdx === idx
+                      ? 'bg-elevated text-cyan-300 font-medium'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {scr.screenName}
+                  {isDirty ? ' *' : ''}
+                </button>
+              );
+            })}
+          </div>
+          <span className="text-xs text-slate-500 font-mono">
+            {totalChanges > 0
+              ? `${totalChanges} unsaved edit${totalChanges === 1 ? '' : 's'}`
+              : 'Original decoded state'}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {totalChanges > 0 && (
+            <button
+              type="button"
+              onClick={handleResetAll}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-xs text-slate-200 hover:border-slate-500 whitespace-nowrap"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset Edits
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={rebuilding || totalChanges === 0 || Boolean(parsedLive.error)}
+            onClick={handleRebuildWorkingCopy}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-xs hover:bg-cyan-400 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+          >
+            <Save className="w-3.5 h-3.5" />
+            {rebuilding ? 'Compiling AXML & Signing...' : 'Save & Rebuild APK'}
+          </button>
+        </div>
+      </div>
+
+      {/* Honest runtime note */}
+      <div className="px-1 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+        <div className="flex items-center gap-2">
+          <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <span>
+            Live preview renders decoded AXML layouts and ARSC strings from <span className="font-mono text-cyan-300">{report.fileName}</span> in real time. Native Android execution &amp; Logcat require an external ADB/emulator bridge.
+          </span>
+        </div>
+      </div>
+
+      {/* 3-Panel Studio Grid */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
+        {/* Panel A: Live Interactive App Preview */}
+        <ApkLivePreviewPane
+          appLabel={liveAppLabel}
+          screenName={activeScreen?.screenName ?? 'No layouts'}
+          linkedActivity={activeScreen?.linkedActivity ?? null}
+          rootNode={displayRootNode}
+          nodeCount={parsedLive.nodeCount}
+          parseError={parsedLive.error}
+          selectedNodeId={selectedNodeId}
+          selectedNode={selectedNode}
+          availableScreens={report.layouts.map((l) => ({ screenName: l.screenName, layoutFile: l.layoutFile }))}
+          onSelectAndTraceNode={handleSelectAndTraceNode}
+          onUpdateNodeAttr={handleUpdateNodeAttr}
+          onNavigateScreen={(targetName) => {
+            const nextIdx = report.layouts.findIndex((l) => l.screenName === targetName);
+            if (nextIdx >= 0) {
+              setActiveLayoutIdx(nextIdx);
+              setSelectedNodeId(null);
+              setTrace(null);
+              onNotify(`Navigated preview to ${targetName}`);
+            }
+          }}
+        />
+
+        {/* Panel B: Live Code & Resource Editor */}
+        <section className="xl:col-span-5 bg-panel border border-slate-800 rounded-xl flex flex-col overflow-hidden min-h-[620px]">
+          <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-subtle">
+            <div className="flex items-center gap-2">
+              <Code2 className="w-4 h-4 text-cyan-400" />
+              <h2 className="text-xs font-semibold text-slate-100">Live Code &amp; Resource Editor</h2>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1 text-[11px]">
+              {[
+                { id: 'layout', label: 'Layout XML' },
+                { id: 'arsc', label: 'ARSC Strings' },
+                { id: 'manifest', label: 'Manifest' },
+                { id: 'smali', label: 'Smali' },
+                { id: 'pseudo-java', label: 'Pseudo-Java' },
+                { id: 'diff', label: `Diff${activeDiff.added + activeDiff.removed > 0 ? ` (${activeDiff.added + activeDiff.removed})` : ''}` },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setPanelBTab(tab.id as typeof panelBTab)}
+                  className={`px-2 py-1 rounded whitespace-nowrap transition-colors ${
+                    panelBTab === tab.id ? 'bg-elevated text-cyan-300 font-medium' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Tab: Live Layout XML Editor */}
+          {panelBTab === 'layout' && activeScreen && (
+            <div className="flex-1 flex flex-col min-h-0">
+              {/* Quick Insert Widget Toolbar */}
+              <div className="px-3 py-2 border-b border-slate-800/80 bg-editor-bar flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-slate-500 font-mono">{activeScreen.layoutFile}</span>
+                  {activeXmlLineForSelected && (
+                    <span className="text-cyan-400 font-mono">· Line {activeXmlLineForSelected}</span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  {(['Button', 'TextView', 'EditText', 'Switch'] as QuickWidgetKind[]).map((kind) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      onClick={() => handleInsertWidget(kind)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-canvas border border-slate-700/80 text-slate-300 hover:border-cyan-500/60 hover:text-cyan-300 whitespace-nowrap"
+                    >
+                      <Plus className="w-2.5 h-2.5" />
+                      {kind}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setShowSyntaxHighlight((v) => !v)}
+                    className={`px-2 py-0.5 rounded border whitespace-nowrap ${
+                      showSyntaxHighlight
+                        ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300'
+                        : 'bg-canvas border-slate-700/80 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {showSyntaxHighlight ? 'Edit Mode' : 'Highlight'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Validation Warning Strip */}
+              {parsedLive.error && (
+                <div className="px-3 py-2 bg-rose-950/30 border-b border-rose-500/40 text-xs text-rose-300 font-mono">
+                  XML Syntax Error: {parsedLive.error}
+                </div>
+              )}
+
+              {/* Editor or Highlighted View */}
+              {showSyntaxHighlight && highlightedXml ? (
+                <div className="flex-1 overflow-auto bg-canvas p-3">
+                  <pre className="font-mono text-xs leading-6 whitespace-pre overflow-x-auto">
+                    <code dangerouslySetInnerHTML={{ __html: highlightedXml }} />
+                  </pre>
+                </div>
+              ) : (
+                <div className="flex-1 flex bg-canvas overflow-auto min-h-[460px] max-h-[600px]">
+                  <div className="py-3 px-2.5 text-right select-none font-mono text-[11px] text-slate-600 border-r border-slate-800/70 leading-6 shrink-0">
+                    {xmlLines.map((_, i) => (
+                      <div
+                        key={i}
+                        className={activeXmlLineForSelected === i + 1 ? 'text-cyan-400 font-semibold' : ''}
+                      >
+                        {i + 1}
+                      </div>
+                    ))}
+                  </div>
+                  <textarea
+                    aria-label="Live Layout XML Code Editor"
+                    spellCheck={false}
+                    value={activeLayoutXml}
+                    onChange={(e) => updateActiveLayoutXml(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Tab') {
+                        e.preventDefault();
+                        const el = e.currentTarget;
+                        const start = el.selectionStart;
+                        const end = el.selectionEnd;
+                        const next = `${activeLayoutXml.slice(0, start)}  ${activeLayoutXml.slice(end)}`;
+                        updateActiveLayoutXml(next);
+                        requestAnimationFrame(() => {
+                          el.selectionStart = el.selectionEnd = start + 2;
+                        });
+                      }
+                    }}
+                    className="flex-1 min-w-0 p-3 bg-transparent text-slate-100 font-mono text-xs leading-6 resize-none focus:outline-none whitespace-pre overflow-x-auto"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Tab: Live ARSC Resource Editor */}
+          {panelBTab === 'arsc' && (
+            <div className="flex-1 flex flex-col min-h-0">
+              <div className="p-3 border-b border-slate-800 flex items-center justify-between gap-2 bg-editor-bar">
+                <input
+                  type="text"
+                  aria-label="Filter ARSC resources"
+                  value={arscSearch}
+                  onChange={(e) => setArscSearch(e.target.value)}
+                  placeholder="Filter strings, IDs, or values..."
+                  className="flex-1 px-2.5 py-1.5 rounded bg-canvas border border-slate-700 text-xs text-slate-200"
+                />
+                <span className="text-[11px] font-mono text-slate-500 shrink-0">
+                  {report.resources.length} entries
+                </span>
+              </div>
+              <div className="flex-1 overflow-y-auto divide-y divide-slate-800/70 max-h-[540px]">
+                {report.resources
+                  .filter(
+                    (r) =>
+                      !arscSearch ||
+                      r.name.toLowerCase().includes(arscSearch.toLowerCase()) ||
+                      r.value.toLowerCase().includes(arscSearch.toLowerCase()) ||
+                      r.idHex.toLowerCase().includes(arscSearch.toLowerCase()),
+                  )
+                  .map((r) => {
+                    const key = `${r.type}/${r.name}`;
+                    const currentVal = resourceOverrides[key] ?? resourceOverrides[r.idHex.toLowerCase()] ?? r.value;
+                    const isEdited = currentVal !== r.value;
+                    return (
+                      <div key={`${r.idHex}_${r.name}`} className="p-3 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                          <span className="text-cyan-300 truncate">
+                            @{r.type}/{r.name}
+                          </span>
+                          <span className="text-slate-500 shrink-0">
+                            {r.idHex} {isEdited ? '· modified' : ''}
+                          </span>
+                        </div>
+                        <input
+                          type="text"
+                          aria-label={`Edit resource ${r.name}`}
+                          value={currentVal}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setResourceOverrides((prev) => {
+                              const next = { ...prev };
+                              if (val === r.value) {
+                                delete next[key];
+                                delete next[r.idHex.toLowerCase()];
+                              } else {
+                                next[key] = val;
+                              }
+                              return next;
+                            });
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded bg-canvas border border-slate-700 text-xs font-mono text-slate-100"
+                        />
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+          )}
+
+          {/* Tab: Live AndroidManifest.xml Editor */}
+          {panelBTab === 'manifest' && (
+            <div className="flex-1 flex flex-col min-h-0">
+              <div className="px-3 py-2 border-b border-slate-800 bg-editor-bar flex items-center justify-between text-[11px] font-mono text-slate-400">
+                <span>AndroidManifest.xml (compiles to Binary AXML on rebuild)</span>
+                {manifestModified && <span className="text-cyan-400">Modified</span>}
+              </div>
+              <textarea
+                aria-label="Live AndroidManifest XML Editor"
+                spellCheck={false}
+                value={manifestDraft}
+                onChange={(e) => setManifestDraft(e.target.value)}
+                className="flex-1 p-3 bg-canvas text-slate-100 font-mono text-xs leading-6 resize-none focus:outline-none min-h-[460px] max-h-[600px] whitespace-pre"
+              />
+            </div>
+          )}
+
+          {/* Tab: Reconstructed Smali / Pseudo-Java */}
+          {(panelBTab === 'smali' || panelBTab === 'pseudo-java') && (
+            <div className="flex-1 flex flex-col min-h-0">
+              <div className="px-3 py-2 border-b border-slate-800 bg-editor-bar text-[11px] font-mono text-slate-400 flex items-center justify-between gap-2">
+                <span className="truncate">
+                  {panelBTab === 'smali'
+                    ? `Reconstructed Smali · ${trace?.candidates[0]?.className ?? report.dexFiles[0]?.classes[0]?.className ?? 'No DEX class'}`
+                    : 'Reconstructed Pseudo-Java (Structural DEX skeleton, read-only)'}
+                </span>
+              </div>
+              <pre className="p-3 text-[11px] font-mono text-slate-200 bg-canvas overflow-auto leading-6 flex-1 max-h-[540px]">
+                {panelBTab === 'smali'
+                  ? trace?.candidates[0]?.smaliSnippet ??
+                    report.dexFiles[0]?.classes[0]?.reconstructedSmali ??
+                    'Tap a UI button in the Live Preview to inspect its traced DEX/Smali class.'
+                  : trace?.candidates[0]?.pseudoJavaSnippet ??
+                    report.dexFiles[0]?.classes[0]?.reconstructedPseudoJava ??
+                    'Tap a UI button in the Live Preview to inspect its structural Pseudo-Java class.'}
+              </pre>
+            </div>
+          )}
+
+          {/* Tab: Live Unified Diff */}
+          {panelBTab === 'diff' && (
+            <div className="flex-1 flex flex-col min-h-0">
+              <div className="px-3 py-2 border-b border-slate-800 bg-editor-bar flex items-center justify-between text-[11px] font-mono">
+                <span className="text-slate-300 inline-flex items-center gap-1.5">
+                  <GitCompare className="w-3.5 h-3.5 text-cyan-400" />
+                  {activeScreen?.layoutFile}
+                </span>
+                <span className="text-slate-400">
+                  <span className="text-emerald-400">+{activeDiff.added}</span> ·{' '}
+                  <span className="text-rose-400">-{activeDiff.removed}</span>
+                </span>
+              </div>
+              <div className="flex-1 overflow-auto bg-canvas p-3 font-mono text-[11px] leading-5 max-h-[540px]">
+                {activeDiff.added === 0 && activeDiff.removed === 0 ? (
+                  <p className="text-slate-500 p-2">
+                    No edits yet on {activeScreen?.screenName}.xml. Edit the Layout XML or use the Quick Inspector to see live line changes here.
+                  </p>
+                ) : (
+                  activeDiff.items.map((item, idx) => (
+                    <div
+                      key={idx}
+                      className={`px-2 whitespace-pre ${
+                        item.kind === 'added'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : item.kind === 'removed'
+                            ? 'bg-rose-500/15 text-rose-300'
+                            : 'text-slate-400'
+                      }`}
+                    >
+                      {item.kind === 'added' ? '+ ' : item.kind === 'removed' ? '- ' : '  '}
+                      {item.text}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Panel C: Tap-to-Code Trace, Rebuild Verification & AI Debugger */}
+        <section className="xl:col-span-3 bg-panel border border-slate-800 rounded-xl flex flex-col overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-800 flex items-center gap-2 bg-subtle">
+            <Sparkles className="w-4 h-4 text-cyan-400" />
+            <h2 className="text-xs font-semibold text-slate-100">Trace &amp; AI Debugger</h2>
+          </div>
+
+          <div className="p-4 flex-1 space-y-4 text-xs overflow-y-auto max-h-[620px]">
+            {/* Verified Rebuild Output Card */}
+            {rebuildSummary && (
+              <div className="p-3 rounded-lg bg-emerald-950/20 border border-emerald-500/40 space-y-2">
+                <p className="font-semibold text-emerald-300 flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  Working-Copy APK Rebuilt
+                </p>
+                <p className="font-mono text-[11px] text-slate-200 break-all">{rebuildSummary.outputPath}</p>
+                <p className="font-mono text-[11px] text-slate-400">
+                  {formatBytes(rebuildSummary.size)} · SHA-256 {rebuildSummary.sha256.slice(0, 12)}...
+                </p>
+                <ul className="list-disc pl-4 text-[11px] font-mono text-slate-300 space-y-0.5">
+                  {rebuildSummary.compiledEntries.map((entry) => (
+                    <li key={entry}>{entry}</li>
+                  ))}
+                </ul>
+                <button
+                  type="button"
+                  onClick={() => onLoadApkPath(rebuildSummary.outputPath)}
+                  className="w-full py-1.5 px-3 rounded-md bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 font-medium hover:bg-emerald-500/30"
+                >
+                  Load Rebuilt APK
+                </button>
+              </div>
+            )}
+
+            {tracing ? (
+              <p className="text-xs text-cyan-300">Tracing element across AXML, ARSC, and DEX tables...</p>
+            ) : trace ? (
+              <>
+                <div className="space-y-1.5">
+                  <p className="font-medium text-slate-200">Evidence-Backed Trace Chain</p>
+                  {trace.chain.map((step, i) => (
+                    <div
+                      key={step.stage}
+                      className="px-2.5 py-2 rounded-lg bg-canvas border border-slate-800 space-y-0.5 overflow-hidden"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
+                        <span className="text-slate-500 truncate">
+                          {i + 1}. {step.stage}
+                        </span>
+                        <span
+                          className={`shrink-0 ${
+                            step.status === 'verified'
+                              ? 'text-emerald-400'
+                              : step.status === 'candidate'
+                                ? 'text-cyan-400'
+                                : 'text-amber-400'
+                          }`}
+                        >
+                          {step.status}
+                        </span>
+                      </div>
+                      <p className="font-mono text-[11px] text-slate-100 truncate" title={step.label}>
+                        {step.label}
+                      </p>
+                      <p className="font-mono text-[10px] text-slate-400 truncate" title={step.detail}>
+                        {step.detail}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="space-y-2">
+                  <p className="font-medium text-slate-200">Candidate DEX Methods ({trace.candidates.length})</p>
+                  {trace.candidates.length === 0 ? (
+                    <p className="text-amber-300">No static DEX method matched with high evidence.</p>
+                  ) : (
+                    trace.candidates.map((cand) => (
+                      <div
+                        key={`${cand.className}.${cand.methodName}`}
+                        className="p-2.5 rounded-lg bg-canvas border border-slate-800 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setPanelBTab('smali')}
+                            className="font-mono text-cyan-300 hover:underline truncate text-left"
+                          >
+                            {cand.methodName}()
+                          </button>
+                          <span className="font-mono text-[11px] text-emerald-400 shrink-0">{cand.confidence}</span>
+                        </div>
+                        <p className="font-mono text-[10px] text-slate-400 truncate">{cand.className}</p>
+                        <ul className="list-disc pl-4 space-y-0.5 text-[10px] text-slate-400 break-words">
+                          {cand.evidence.map((ev, idx) => (
+                            <li key={idx} className="break-all">
+                              {ev}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                {trace.unresolvedRelationships.length > 0 && (
+                  <div className="p-3 rounded-lg bg-amber-950/20 border border-amber-500/30 space-y-1">
+                    <p className="font-medium text-amber-300 flex items-center gap-1.5">
+                      <ShieldAlert className="w-3.5 h-3.5" />
+                      Unresolved Relationships
+                    </p>
+                    {trace.unresolvedRelationships.map((u, i) => (
+                      <p key={i} className="text-[11px] text-amber-200/80">
+                        {u}
+                      </p>
+                    ))}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    onAskAiAboutTrace(
+                      `Analyze the traced Android UI element "${trace.selectedElement.text ?? trace.selectedElement.resourceId}" (${trace.selectedElement.viewClass}) in APK ${report.fileName} (${report.manifest.packageName}), layout ${trace.layoutFile}. Top DEX candidate: ${trace.candidates[0] ? `${trace.candidates[0].className}.${trace.candidates[0].methodName}` : 'Unresolved'}. Explain what this control triggers and suggest safe reverse-engineering modifications.`,
+                    )
+                  }
+                  className="w-full py-2 px-3 rounded-lg bg-cyan-500 text-slate-950 font-semibold hover:bg-cyan-400 transition-colors"
+                >
+                  Ask Gemini to Explain &amp; Audit Trace
+                </button>
+              </>
+            ) : (
+              <div className="space-y-3 text-slate-400">
+                <p>
+                  Tap any control in <strong>Live App Preview</strong> to trace it to its Layout XML line, ARSC resource, and DEX/Smali handler—or edit the XML directly to see instant visual updates.
+                </p>
+                <div className="p-3 rounded-lg bg-canvas border border-slate-800 space-y-1.5">
+                  <p className="text-slate-200 font-medium flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-cyan-400" />
+                    Logcat &amp; Device Runtime
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    Not connected. Attach an authorized Android emulator or ADB bridge for native runtime execution and live Logcat streaming.
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+};

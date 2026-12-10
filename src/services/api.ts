@@ -236,18 +236,24 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ apkId, layoutFile, nodeId }),
     }),
-  repackageApk: (apkId: string, modifications: { entryPath: string; content: string }[], signerAlias = 'aimanager-dev-key') =>
+  repackageApk: (
+    apkId: string,
+    modifications: { entryPath: string; content: string; encoding?: 'utf8' | 'axml' }[],
+    signerAlias = 'aimanager-dev-key',
+    resourceOverrides?: Record<string, string>,
+  ) =>
     apiJson<{
       outputPath: string;
       sha256: string;
       size: number;
       signedWith: string;
       originalPreserved: string;
+      compiledEntries: string[];
       warnings: string[];
     }>('/api/apk/repackage', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ apkId, modifications, signerAlias }),
+      body: JSON.stringify({ apkId, modifications, signerAlias, resourceOverrides }),
     }),
 
   // Execution & Build Center

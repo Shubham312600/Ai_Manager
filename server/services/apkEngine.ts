@@ -185,6 +185,13 @@ export function decodeBinaryAxml(buf: Buffer, resourceLookup?: Map<string, strin
 }
 
 // Minimal valid Binary AXML encoder for generating real binary sample APKs and saving edited XML
+function encodeUtf8PoolLen(len: number): Buffer {
+  if (len < 0x80) {
+    return Buffer.from([len]);
+  }
+  return Buffer.from([((len >> 8) & 0x7f) | 0x80, len & 0xff]);
+}
+
 function encodeStringPool(strings: string[]): Buffer {
   const encodedStrings: Buffer[] = [];
   const offsets: number[] = [];
@@ -192,9 +199,14 @@ function encodeStringPool(strings: string[]): Buffer {
   for (const str of strings) {
     offsets.push(currentOffset);
     const utf8 = Buffer.from(str, 'utf8');
-    const charLen = Math.min(127, str.length);
-    const byteLen = Math.min(127, utf8.length);
-    const entry = Buffer.concat([Buffer.from([charLen, byteLen]), utf8.subarray(0, byteLen), Buffer.from([0])]);
+    const charLen = Math.min(32767, str.length);
+    const byteLen = Math.min(32767, utf8.length);
+    const entry = Buffer.concat([
+      encodeUtf8PoolLen(charLen),
+      encodeUtf8PoolLen(byteLen),
+      utf8.subarray(0, byteLen),
+      Buffer.from([0]),
+    ]);
     encodedStrings.push(entry);
     currentOffset += entry.length;
   }
@@ -340,6 +352,82 @@ function encodeSimpleTreeToAxml(root: SimpleXmlNode): Buffer {
   rootHeader.writeUInt16LE(8, 2);
   rootHeader.writeUInt32LE(8 + body.length, 4);
   return Buffer.concat([rootHeader, body]);
+}
+
+function unescapeXmlEntitiesServer(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+export function encodeXmlStringToAxml(xml: string): Buffer {
+  const withoutComments = xml.replace(/<!--[\s\S]*?-->/g, '').trim();
+  const tokenRegex = /<\/?[a-zA-Z0-9_.:-]+(?:\s+[^<>]*?)?\/?>|<\?[\s\S]*?\?>/g;
+  const tokens = withoutComments.match(tokenRegex) ?? [];
+  if (tokens.length === 0) {
+    throw new Error('Cannot encode empty or invalid XML to binary AXML.');
+  }
+  const leftover = withoutComments.replace(tokenRegex, '').trim();
+  if (leftover.includes('<') || leftover.includes('>')) {
+    throw new Error('Malformed XML syntax detected before binary AXML compilation.');
+  }
+
+  const stack: SimpleXmlNode[] = [];
+  let root: SimpleXmlNode | null = null;
+
+  for (const token of tokens) {
+    if (token.startsWith('<?')) continue;
+    if (token.startsWith('</')) {
+      const closeMatch = token.match(/^<\/([a-zA-Z0-9_.:-]+)\s*>$/);
+      const top = stack.pop();
+      if (!closeMatch || !top || top.tag !== closeMatch[1]) {
+        throw new Error(`Mismatched XML closing tag "${token}" while compiling binary AXML.`);
+      }
+      continue;
+    }
+
+    const selfClosing = token.endsWith('/>');
+    const tagMatch = token.match(/^<([a-zA-Z0-9_.:-]+)/);
+    if (!tagMatch) continue;
+    const tag = tagMatch[1];
+    const attrSlice = token.slice(tagMatch[0].length, selfClosing ? -2 : -1);
+
+    const attrs: Record<string, string> = {};
+    const attrRegex = /([a-zA-Z0-9_.:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+    let m: RegExpExecArray | null;
+    while ((m = attrRegex.exec(attrSlice)) !== null) {
+      const key = m[1];
+      if (key === 'xmlns' || key.startsWith('xmlns:')) continue;
+      let val = unescapeXmlEntitiesServer(m[2] ?? m[3] ?? '');
+      // Convert decoded "@type/name (0x7f080004)" back to "@0x7f080004" so TYPE_REFERENCE stays intact
+      const refHexMatch = val.match(/^@[a-zA-Z0-9_]+\/[a-zA-Z0-9_.-]+\s*\((0x[0-9a-fA-F]{8})\)$/);
+      if (refHexMatch) {
+        val = `@${refHexMatch[1]}`;
+      }
+      attrs[key] = val;
+    }
+
+    const node: SimpleXmlNode = { tag, attrs, children: [] };
+    if (stack.length > 0) {
+      stack[stack.length - 1].children.push(node);
+    } else if (!root) {
+      root = node;
+    } else {
+      throw new Error(`Multiple root XML tags (<${root.tag}> and <${tag}>) cannot be compiled to AXML.`);
+    }
+    if (!selfClosing) stack.push(node);
+  }
+
+  if (stack.length > 0) {
+    throw new Error(`Unclosed XML tag <${stack[stack.length - 1].tag}>.`);
+  }
+  if (!root) {
+    throw new Error('No root XML element found to compile into binary AXML.');
+  }
+  return encodeSimpleTreeToAxml(root);
 }
 
 // ============================================================================
@@ -1183,20 +1271,32 @@ const analyzedApks = new Map<string, ApkAnalysisReport>();
 
 export async function listWorkspaceApks(): Promise<{ path: string; name: string; size: number; modifiedAt: string }[]> {
   await ensureSampleApkExists();
-  const items = await fs.readdir(APKS_DIR, { withFileTypes: true });
   const apks: { path: string; name: string; size: number; modifiedAt: string }[] = [];
-  for (const item of items) {
-    if (!item.isDirectory() && item.name.toLowerCase().endsWith('.apk')) {
-      const full = path.join(APKS_DIR, item.name);
-      const st = await fs.stat(full);
-      apks.push({
-        path: toRelativeWorkspacePath(full),
-        name: item.name,
-        size: st.size,
-        modifiedAt: st.mtime.toISOString(),
-      });
+
+  const scanDir = async (dir: string, filterPrefix?: (name: string) => boolean) => {
+    try {
+      const items = await fs.readdir(dir, { withFileTypes: true });
+      for (const item of items) {
+        const full = path.join(dir, item.name);
+        if (item.isDirectory()) {
+          await scanDir(full, filterPrefix);
+        } else if (item.name.toLowerCase().endsWith('.apk') && (!filterPrefix || filterPrefix(item.name))) {
+          const st = await fs.stat(full);
+          apks.push({
+            path: toRelativeWorkspacePath(full),
+            name: item.name,
+            size: st.size,
+            modifiedAt: st.mtime.toISOString(),
+          });
+        }
+      }
+    } catch {
+      // Ignore missing directory
     }
-  }
+  };
+
+  await scanDir(APKS_DIR);
+  await scanDir(WORKING_COPIES_DIR, (name) => name.includes('_rebuilt_'));
   return apks.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
 }
 
@@ -1515,14 +1615,16 @@ export function traceLayoutElementToCode(apkId: string, layoutFile: string, node
 // ============================================================================
 export async function repackageAndSignApk(
   apkId: string,
-  modifications: { entryPath: string; content: string }[],
+  modifications: { entryPath: string; content: string; encoding?: 'utf8' | 'axml' }[],
   signerAlias = 'aimanager-dev-key',
+  resourceOverrides?: Record<string, string>,
 ): Promise<{
   outputPath: string;
   sha256: string;
   size: number;
   signedWith: string;
   originalPreserved: string;
+  compiledEntries: string[];
   warnings: string[];
 }> {
   const report = analyzedApks.get(apkId);
@@ -1538,8 +1640,57 @@ export async function repackageAndSignApk(
     nextZip[entryName] = data;
   }
 
+  const compiledEntries: string[] = [];
+  const warnings: string[] = [];
+
   for (const mod of modifications) {
-    nextZip[mod.entryPath] = new Uint8Array(Buffer.from(mod.content, 'utf8'));
+    const cleanEntry = mod.entryPath.replace(/^\/+/, '');
+    if (!cleanEntry || cleanEntry.includes('..')) {
+      throw new Error(`Invalid APK entry path "${mod.entryPath}"`);
+    }
+    const existingRaw = unzipped[cleanEntry] ? Buffer.from(unzipped[cleanEntry]) : null;
+    const shouldEncodeAxml =
+      mod.encoding === 'axml' ||
+      (mod.encoding !== 'utf8' &&
+        (cleanEntry === 'AndroidManifest.xml' || /^res\/layout[^/]*\/.+\.xml$/i.test(cleanEntry)) &&
+        (existingRaw ? isBinaryAxml(existingRaw) : true));
+
+    if (shouldEncodeAxml) {
+      const encoded = encodeXmlStringToAxml(mod.content);
+      nextZip[cleanEntry] = new Uint8Array(encoded);
+      compiledEntries.push(`${cleanEntry} (Binary AXML)`);
+    } else {
+      nextZip[cleanEntry] = new Uint8Array(Buffer.from(mod.content, 'utf8'));
+      compiledEntries.push(`${cleanEntry} (UTF-8)`);
+    }
+  }
+
+  if (resourceOverrides && Object.keys(resourceOverrides).length > 0) {
+    const updatedResources = report.resources.map((r) => {
+      const override =
+        resourceOverrides[r.idHex.toLowerCase()] ??
+        resourceOverrides[`${r.type}/${r.name}`];
+      return override !== undefined ? { ...r, value: override } : r;
+    });
+    // Rebuild binary resources.arsc for standard structured string tables (such as sample/dev APKs)
+    const canRebuildSimpleArsc =
+      report.resources.length > 0 &&
+      report.resources.every((r) => r.name && !r.name.startsWith('res_entry_'));
+    if (canRebuildSimpleArsc) {
+      const arscBuf = buildValidSampleArsc(
+        updatedResources.map((r) => ({ type: r.type, name: r.name, value: r.value })),
+      );
+      nextZip['resources.arsc'] = new Uint8Array(arscBuf);
+      compiledEntries.push('resources.arsc (Binary ARSC)');
+    } else {
+      nextZip['assets/ai_manager_resource_overrides.json'] = new Uint8Array(
+        Buffer.from(JSON.stringify(resourceOverrides, null, 2), 'utf8'),
+      );
+      compiledEntries.push('assets/ai_manager_resource_overrides.json (Override Map)');
+      warnings.push(
+        'Complex third-party resources.arsc binary was preserved unmodified; resource edits were exported to assets/ai_manager_resource_overrides.json.',
+      );
+    }
   }
 
   // Generate fresh MANIFEST.MF with real SHA-256 digests + RSA dev signature block
@@ -1568,10 +1719,16 @@ export async function repackageAndSignApk(
   );
 
   const rebuilt = zipSync(nextZip, { level: 6 });
-  const outName = `${path.basename(report.fileName, '.apk')}_rebuilt_${Date.now()}.apk`;
+  const baseName = path.basename(report.fileName, '.apk').replace(/_rebuilt_\d+$/, '');
+  const outName = `${baseName}_rebuilt_${Date.now()}.apk`;
   const outAbs = path.join(WORKING_COPIES_DIR, apkId, outName);
   await fs.mkdir(path.dirname(outAbs), { recursive: true });
   await fs.writeFile(outAbs, rebuilt);
+
+  warnings.push(
+    'Original APK signature was invalidated by modification and replaced with a local AI Manager development signature.',
+    'For Play Store or production Android installation, sign the rebuilt archive with your authorized release keystore using apksigner (v2/v3).',
+  );
 
   const sha256 = crypto.createHash('sha256').update(rebuilt).digest('hex');
   return {
@@ -1580,9 +1737,7 @@ export async function repackageAndSignApk(
     size: rebuilt.byteLength,
     signedWith: `${signerAlias} (2048-bit RSA SHA-256 dev signature)`,
     originalPreserved: report.originalPath,
-    warnings: [
-      'Original APK signature was invalidated by modification and replaced with a local AI Manager development signature.',
-      'For Play Store or production Android installation, sign the rebuilt archive with your authorized release keystore using apksigner (v2/v3).',
-    ],
+    compiledEntries,
+    warnings,
   };
 }
