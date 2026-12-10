@@ -116,6 +116,7 @@ export async function inspectArchive(relativePath: string): Promise<ArchiveInspe
       bombRisk = true;
       notes.push(`Archive exceeds entry cap (${MAX_ARCHIVE_ENTRIES}); truncated listing.`);
     }
+    const validItems: { key: string; data: Uint8Array; isDirectory: boolean }[] = [];
     for (const key of keys.slice(0, MAX_ARCHIVE_ENTRIES)) {
       if (!isSafeArchiveEntryPath(key)) {
         pathTraversalBlocked += 1;
@@ -129,13 +130,18 @@ export async function inspectArchive(relativePath: string): Promise<ArchiveInspe
         notes.push(`Uncompressed payload exceeds ${MAX_UNCOMPRESSED_BYTES / (1024 * 1024)}MB safety threshold.`);
         break;
       }
+      validItems.push({ key, data, isDirectory });
+    }
+    const overallRatio = totalUncompressedBytes > 0 ? Math.max(0, Math.round((1 - raw.length / totalUncompressedBytes) * 100)) : 0;
+    const scaleFactor = totalUncompressedBytes > 0 ? raw.length / totalUncompressedBytes : 1;
+    for (const { key, data, isDirectory } of validItems) {
       entries.push({
         path: key,
         name: path.basename(key.replace(/\/$/, '')) || key,
         isDirectory,
         size: data.byteLength,
-        compressedSize: Math.round(data.byteLength * (raw.length / Math.max(1, totalUncompressedBytes || 1))),
-        compressionRatio: 0,
+        compressedSize: isDirectory ? 0 : Math.min(data.byteLength, Math.round(data.byteLength * scaleFactor)),
+        compressionRatio: isDirectory ? 0 : overallRatio,
       });
     }
   } else {

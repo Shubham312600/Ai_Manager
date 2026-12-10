@@ -59,9 +59,15 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
   const [termCwd, setTermCwd] = useState(activeProject || 'projects');
   const [termInput, setTermInput] = useState('');
   const [termRunning, setTermRunning] = useState(false);
-  const [termLogs, setTermLogs] = useState<ExecutionResult[]>([]);
+  const [termLogs, setTermLogs] = useState<{ cwd: string; entry: ExecutionResult }[]>([]);
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
+
+  useEffect(() => {
+    if (activeProject) {
+      setTermCwd(activeProject);
+    }
+  }, [activeProject]);
 
   // Live Project Lab (Checkpoints) state
   const [checkpoints, setCheckpoints] = useState<CheckpointRecord[]>([]);
@@ -139,8 +145,9 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
     setHistoryIdx(-1);
     if (!commandOverride) setTermInput('');
     try {
-      const { result } = await api.runTerminal(cmd, termCwd);
-      setTermLogs((prev) => [...prev, result]);
+      const executedCwd = termCwd;
+      const { result } = await api.runTerminal(cmd, executedCwd);
+      setTermLogs((prev) => [...prev, { cwd: executedCwd, entry: result }]);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Terminal command rejected', 'error');
     } finally {
@@ -204,7 +211,7 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
               Inspect project stacks and execute runnable scripts inside a confined workspace sandbox (10s timeout, 256 KB cap).
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 max-w-full">
             <label htmlFor="build-project-select" className="text-xs text-slate-400">
               Project
             </label>
@@ -215,7 +222,7 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
                 onSelectProject(e.target.value);
                 void loadBuildInfo(e.target.value);
               }}
-              className="bg-slate-900 border border-slate-700 rounded-md px-3 py-1.5 text-sm text-slate-100 font-mono focus:outline-none focus:border-cyan-500"
+              className="min-w-0 max-w-full bg-slate-900 border border-slate-700 rounded-md px-3 py-1.5 text-sm text-slate-100 font-mono focus:outline-none focus:border-cyan-500"
             >
               {projectOptions.map((p) => (
                 <option key={p} value={p}>
@@ -452,7 +459,7 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
               Allowlisted, non-interactive command execution strictly confined to <span className="font-mono text-slate-300">workspace/</span>.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 max-w-full">
             <label htmlFor="term-cwd" className="text-xs text-slate-400">
               CWD
             </label>
@@ -461,8 +468,17 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
               value={termCwd}
               onChange={(e) => setTermCwd(e.target.value)}
               placeholder="projects"
-              className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1 text-xs font-mono text-slate-100 w-48 focus:outline-none focus:border-cyan-500"
+              className="bg-slate-900 border border-slate-700 rounded px-2.5 py-1 text-xs font-mono text-slate-100 w-44 sm:w-48 max-w-full focus:outline-none focus:border-cyan-500"
             />
+            {termLogs.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setTermLogs([])}
+                className="px-2.5 py-1 rounded border border-slate-700 bg-slate-900 text-xs text-slate-300 hover:bg-slate-800 whitespace-nowrap"
+              >
+                Clear
+              </button>
+            )}
           </div>
         </div>
 
@@ -498,18 +514,18 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
           <div className="flex-1 p-4 font-mono text-xs space-y-4 overflow-y-auto max-h-[520px]">
             {termLogs.length === 0 ? (
               <div className="text-slate-500">
-                Allowlisted binaries: ls, cat, head, tail, wc, find, grep, pwd, stat, file, sha256sum, node, python3, npm, tsx.
+                Allowlisted binaries: ls, pwd, cat, head, tail, wc, grep, find, echo, date, uname, node, python3, sha256sum, stat.
                 <br />
                 Enter a command below or choose a quick command above.
               </div>
             ) : (
-              termLogs.map((entry) => (
+              termLogs.map(({ cwd, entry }) => (
                 <div key={entry.id} className="space-y-1 border-b border-slate-900 pb-3 last:border-b-0">
                   <div className="flex items-center justify-between gap-2 text-cyan-400">
-                    <span>
-                      workspace/{termCwd || ''} $ {entry.command}
+                    <span className="truncate">
+                      workspace/{cwd || ''} $ {entry.command}
                     </span>
-                    <span className={`tabular-nums ${entry.exitCode === 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    <span className={`tabular-nums shrink-0 ${entry.exitCode === 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                       exit {entry.exitCode ?? 'ERR'} · {entry.durationMs}ms
                     </span>
                   </div>

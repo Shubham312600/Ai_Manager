@@ -196,6 +196,17 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
     }
   }, [mode, driveAccessToken]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    if (!pendingDriveAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !executingDriveAction) {
+        setPendingDriveAction(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingDriveAction, executingDriveAction]);
+
   const handleExtractArchive = async () => {
     if (!selectedArchivePath || !extractDest.trim()) return;
     setExtracting(true);
@@ -265,21 +276,27 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
         setNewFolderName('');
         onNotify(`Created Drive folder "${pendingDriveAction.name}"`);
       } else if (pendingDriveAction.type === 'upload') {
-        const fileData = await api.readFile(pendingDriveAction.workspacePath);
-        const fileName = pendingDriveAction.workspacePath.split('/').pop() || 'workspace-file.txt';
-        const boundary = `aimanager_boundary_${Date.now()}`;
-        const metadata = JSON.stringify({ name: fileName });
-        const body =
-          `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n` +
-          `--${boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n${fileData.content}\r\n` +
-          `--${boundary}--`;
+        const downloadRes = await fetch(
+          `/api/files/download?path=${encodeURIComponent(pendingDriveAction.workspacePath)}`,
+        );
+        if (!downloadRes.ok) {
+          const errBody = (await downloadRes.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || `Failed to read local file (${downloadRes.status})`);
+        }
+        const fileBlob = await downloadRes.blob();
+        const fileName = pendingDriveAction.workspacePath.split('/').pop() || 'workspace-file.bin';
+        const formData = new FormData();
+        formData.append(
+          'metadata',
+          new Blob([JSON.stringify({ name: fileName })], { type: 'application/json' }),
+        );
+        formData.append('file', fileBlob, fileName);
         const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${driveAccessToken}`,
-            'Content-Type': `multipart/related; boundary=${boundary}`,
           },
-          body,
+          body: formData,
         });
         if (!res.ok) throw new Error(`Drive upload failed (${res.status})`);
         onNotify(`Uploaded "${fileName}" to Google Drive`);
@@ -828,6 +845,9 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
             role="dialog"
             aria-modal="true"
             aria-labelledby="drive-confirm-title"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !executingDriveAction) setPendingDriveAction(null);
+            }}
             className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4"
           >
             <div className="bg-slate-900 border border-slate-700 rounded-lg max-w-md w-full p-5 space-y-4">

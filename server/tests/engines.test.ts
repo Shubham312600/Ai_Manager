@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  copyOrMoveEntry,
   createCheckpoint,
   createEntry,
   deleteToRecycleBin,
@@ -8,6 +9,7 @@ import {
   listDirectory,
   readHexSlice,
   readTextFile,
+  renameEntry,
   resolveSafePath,
   restoreFromRecycleBin,
   rollbackCheckpoint,
@@ -50,6 +52,13 @@ test('workspaceFs blocks path traversal and supports CRUD + recycle bin + checkp
   await deleteToRecycleBin(testFile, true);
   const listing = await listDirectory('projects/script-lab');
   assert.equal(listing.entries.some((e) => e.name === '_unit_test_tmp.txt'), false);
+
+  await assert.rejects(() => renameEntry('', 'renamed'), /workspace root/i);
+  await assert.rejects(() => renameEntry('projects/script-lab', '..'), /Invalid/i);
+  await assert.rejects(
+    () => copyOrMoveEntry('projects/script-lab', 'projects/script-lab', 'copy'),
+    /into itself/i,
+  );
 });
 
 test('archiveEngine creates, inspects, and safely extracts a ZIP archive', async () => {
@@ -61,7 +70,9 @@ test('archiveEngine creates, inspects, and safely extracts a ZIP archive', async
   const inspection = await inspectArchive('projects/_test_bundle.zip');
   assert.equal(inspection.integrityValid, true);
   assert.equal(inspection.securityChecks.pathTraversalBlocked, 0);
-  assert.ok(inspection.entries.some((e) => e.path.endsWith('index.html')));
+  const htmlEntry = inspection.entries.find((e) => e.path.endsWith('index.html'));
+  assert.ok(htmlEntry);
+  assert.ok(htmlEntry!.compressedSize > 0);
 
   const extracted = await extractArchive('projects/_test_bundle.zip', 'projects/_test_extracted');
   assert.ok(extracted.extractedFiles >= 3);
@@ -117,5 +128,17 @@ test('executionEngine detects Node.js, executes real JS script, and blocks shell
   await assert.rejects(
     () => runConfinedTerminalCommand('ls; rm -rf /'),
     /Shell metacharacters/,
+  );
+  await assert.rejects(
+    () => runConfinedTerminalCommand('node -e "process.exit(1)"'),
+    /is disabled/i,
+  );
+  await assert.rejects(
+    () => runConfinedTerminalCommand('python3 -c "print(1)"'),
+    /is disabled/i,
+  );
+  await assert.rejects(
+    () => runConfinedTerminalCommand('find . -delete'),
+    /is disabled/i,
   );
 });

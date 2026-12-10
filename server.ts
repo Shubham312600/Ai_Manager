@@ -260,6 +260,10 @@ app.post('/api/files/upload', upload.single('file'), async (req, res) => {
 app.get('/api/files/download', async (req, res) => {
   try {
     const abs = resolveSafePath(String(req.query.path ?? ''));
+    const stat = await fs.stat(abs);
+    if (stat.isDirectory()) {
+      return res.status(400).json({ error: 'Cannot download a directory directly; create a ZIP archive first.' });
+    }
     res.download(abs);
   } catch (err) {
     handleApiError(res, err);
@@ -305,7 +309,13 @@ app.get('/api/preview/{*filePath}', async (req, res) => {
   try {
     const rawParam = (req.params as Record<string, string | string[]>).filePath;
     const rel = Array.isArray(rawParam) ? rawParam.join('/') : String(rawParam ?? '');
-    const abs = resolveSafePath(rel);
+    let abs = resolveSafePath(rel);
+    const stat = await fs.stat(abs);
+    if (stat.isDirectory()) {
+      abs = resolveSafePath(path.posix.join(rel, 'index.html'));
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
     res.sendFile(abs);
   } catch (err) {
     handleApiError(res, err, 404);
@@ -581,6 +591,15 @@ app.post('/api/patches/:id/:action', async (req, res) => {
   } catch (err) {
     handleApiError(res, err);
   }
+});
+
+// Clean JSON error handler for Multer upload limits and malformed API payloads
+app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (!req.path.startsWith('/api/')) return next(err);
+  if (err instanceof multer.MulterError) {
+    return res.status(413).json({ error: `Upload error: ${err.message}` });
+  }
+  handleApiError(res, err, 400);
 });
 
 // ============================================================================

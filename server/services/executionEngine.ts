@@ -230,8 +230,17 @@ export async function runConfinedTerminalCommand(rawCommand: string, cwdRel = ''
   }
 
   const absCwd = resolveSafePath(cwdRel);
-  // Validate any path-like arguments stay inside WORKSPACE_ROOT
+  const blockedFlagsByBin: Record<string, Set<string>> = {
+    find: new Set(['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprintf']),
+    node: new Set(['-e', '--eval', '-p', '--print', '-r', '--require', '--import']),
+    python3: new Set(['-c', '-m']),
+  };
+  const blockedForBin = blockedFlagsByBin[bin];
+  // Validate flags and ensure path-like arguments stay inside WORKSPACE_ROOT
   for (const arg of args) {
+    if (blockedForBin?.has(arg)) {
+      throw new Error(`Flag "${arg}" is disabled for "${bin}" in confined terminal mode. Run workspace scripts via Build Center instead.`);
+    }
     if (arg.startsWith('-')) continue;
     if (arg.includes('..') || arg.startsWith('/')) {
       const testResolved = path.resolve(absCwd, arg);

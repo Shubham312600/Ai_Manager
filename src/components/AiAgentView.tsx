@@ -26,6 +26,7 @@ interface AiAgentViewProps {
   activeProject: string;
   onPatchApplied: () => void;
   onAuditCompleted: (report: ProjectAuditReport) => void;
+  onModelChanged?: (model: string) => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
 
@@ -35,6 +36,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
   activeProject,
   onPatchApplied,
   onAuditCompleted,
+  onModelChanged,
   onNotify,
 }) => {
   const [subTab, setSubTab] = useState<'agent' | 'changes' | 'audit'>('agent');
@@ -87,9 +89,16 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
     }
   }, [initialPrompt]);
 
+  useEffect(() => {
+    if (activeProject) {
+      setAuditTarget(activeProject);
+    }
+  }, [activeProject]);
+
   const handleModelSwitch = async (nextModel: string) => {
     try {
       await api.setGeminiModel(nextModel);
+      onModelChanged?.(nextModel);
       onNotify(`Explicitly switched active Gemini model to ${nextModel}`);
       await checkModel(nextModel);
     } catch (err) {
@@ -196,12 +205,12 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center p-0.5 bg-[#0E172A] border border-slate-800 rounded-lg">
+        <div className="flex flex-wrap items-center gap-2.5 max-w-full">
+          <div className="flex items-center p-0.5 bg-[#0E172A] border border-slate-800 rounded-lg overflow-x-auto max-w-full">
             <button
               type="button"
               onClick={() => setSubTab('agent')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium ${
+              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
                 subTab === 'agent' ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -210,7 +219,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             <button
               type="button"
               onClick={() => setSubTab('changes')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium ${
+              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
                 subTab === 'changes' ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -219,7 +228,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             <button
               type="button"
               onClick={() => setSubTab('audit')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium ${
+              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
                 subTab === 'audit' ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -254,12 +263,12 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             {modelStatus?.error && <p className="text-amber-200/90 mt-0.5 break-words">{modelStatus.error}</p>}
           </div>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto max-w-full">
           <select
             aria-label="Explicitly select verified Gemini model"
             value={modelStatus?.activeModel ?? 'gemini-3.5-flash-lite'}
             onChange={(e) => handleModelSwitch(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 font-mono text-xs text-slate-200"
+            className="px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 font-mono text-xs text-slate-200 min-w-0 flex-1 sm:flex-none max-w-full"
           >
             {(modelStatus?.supportedAlternatives ?? [
               { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', note: '' },
@@ -274,7 +283,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             type="button"
             disabled={checkingModel}
             onClick={() => checkModel()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#152238] border border-slate-700 text-slate-200 hover:border-cyan-500/50"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#152238] border border-slate-700 text-slate-200 hover:border-cyan-500/50 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${checkingModel ? 'animate-spin' : ''}`} />
             Verify
@@ -314,10 +323,10 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                 messages.map((m) => (
                   <div
                     key={m.id}
-                    className={`rounded-xl p-4 space-y-2.5 ${
+                    className={`rounded-xl p-4 space-y-2.5 break-words ${
                       m.role === 'user'
-                        ? 'bg-[#152238] border border-slate-700/80 ml-8'
-                        : 'bg-[#070D19] border border-slate-800 mr-4'
+                        ? 'bg-[#152238] border border-slate-700/80 ml-2 sm:ml-8'
+                        : 'bg-[#070D19] border border-slate-800 mr-1 sm:mr-4'
                     }`}
                   >
                     <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">

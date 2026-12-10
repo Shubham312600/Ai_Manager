@@ -5,6 +5,7 @@
   --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --color-slate-500: #8796ab;
 }
 
 @layer base {
@@ -12,8 +13,11 @@
   body {
     font-family: var(--font-sans);
     background-color: #070d19;
+    background-image: radial-gradient(ellipse 80% 45% at 50% 0%, rgba(6, 182, 212, 0.055), transparent 68%);
+    background-attachment: fixed;
     color: #e6edf7;
     letter-spacing: 0.005em;
+    overflow-x: hidden;
   }
 
   h1,
@@ -32,8 +36,29 @@
     font-variant-numeric: tabular-nums;
   }
 
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid #06b6d4;
+    outline-offset: 2px;
+  }
+
   .tabular-nums {
     font-variant-numeric: tabular-nums;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 

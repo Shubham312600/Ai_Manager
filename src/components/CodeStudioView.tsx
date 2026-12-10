@@ -53,6 +53,7 @@ interface CodeStudioViewProps {
   runtimes: DetectedRuntime[];
   onActiveFileChange: (path: string | null) => void;
   onAskAiAboutFile: (path: string) => void;
+  onWorkspaceMutated?: () => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
 
@@ -62,6 +63,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   runtimes,
   onActiveFileChange,
   onAskAiAboutFile,
+  onWorkspaceMutated,
   onNotify,
 }) => {
   const [subMode, setSubMode] = useState<'editor' | 'preview' | 'hex' | 'compare' | 'registry'>(initialMode);
@@ -176,6 +178,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
 
   useEffect(() => {
     if (subMode === 'hex' && hexPath) {
+      setSelectedByteIdx(null);
       loadHexSlice(hexPath, Number(hexOffsetInput) || 0);
     }
   }, [subMode, hexPath, loadHexSlice, hexOffsetInput]);
@@ -189,6 +192,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
 
   const highlightedHtml = useMemo(() => {
     if (!activeTab || !activeLang || !activeLang.syntaxHighlighting) return null;
+    if (activeTab.content.length > 200_000) return null;
     const grammar = Prism.languages[activeLang.prismGrammar];
     if (!grammar) return null;
     try {
@@ -203,7 +207,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
     setTabs((prev) => prev.map((t) => (t.path === activeTab.path ? { ...t, content: nextContent } : t)));
   };
 
-  const handleSave = async () => {
+  const handleSave = useCallback(async () => {
     if (!activeTab) return;
     try {
       const normalized =
@@ -215,11 +219,23 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
         prev.map((t) => (t.path === activeTab.path ? { ...t, content: normalized, savedContent: normalized, size: res.size } : t)),
       );
       setPreviewRefreshKey((k) => k + 1);
+      onWorkspaceMutated?.();
       onNotify(`Saved ${activeTab.name}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Save failed', 'error');
     }
-  };
+  }, [activeTab, onNotify, onWorkspaceMutated]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && subMode === 'editor' && activeTab) {
+        e.preventDefault();
+        void handleSave();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [subMode, activeTab, handleSave]);
 
   const handleFormat = () => {
     if (!activeTab) return;
@@ -302,8 +318,9 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
     if (activeTab.name.endsWith('.html') || activeTab.name.endsWith('.htm')) {
       return `/api/preview/${activeTab.path}?v=${previewRefreshKey}`;
     }
-    if (activeTab.path.startsWith('projects/pulse-web-app/')) {
-      return `/api/preview/projects/pulse-web-app/index.html?v=${previewRefreshKey}`;
+    const projectMatch = activeTab.path.match(/^(projects\/[^/]+)\/.+\.(css|js|mjs|svg)$/i);
+    if (projectMatch) {
+      return `/api/preview/${projectMatch[1]}/index.html?v=${previewRefreshKey}`;
     }
     return null;
   }, [activeTab, previewRefreshKey]);
@@ -311,10 +328,10 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   const lines = activeTab ? activeTab.content.split(/\r?\n/) : [];
 
   return (
-    <div className="h-full flex flex-col">
+    <div className="h-full flex flex-col min-w-0 max-w-full overflow-x-hidden">
       {/* Studio Sub-Navigation Strip */}
-      <div className="px-5 py-2.5 border-b border-slate-800/80 bg-[#0B1324] flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-0.5 bg-[#070D19] border border-slate-800 rounded-lg">
+      <div className="px-4 sm:px-5 py-2.5 border-b border-slate-800/80 bg-[#0B1324] flex flex-wrap items-center justify-between gap-3 max-w-full">
+        <div className="flex items-center gap-1 p-0.5 bg-[#070D19] border border-slate-800 rounded-lg overflow-x-auto max-w-full">
           {[
             { id: 'editor', label: 'Code Editor', icon: Code2 },
             { id: 'preview', label: 'Live Preview', icon: Eye },
@@ -328,7 +345,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => setSubMode(item.id as typeof subMode)}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                className={`px-3 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
                   subMode === item.id ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
@@ -392,7 +409,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
       {subMode === 'editor' && (
         <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-[600px]">
           {/* Left File Explorer */}
-          <aside className="lg:col-span-3 xl:col-span-2 border-r border-slate-800/80 bg-[#0A1120] flex flex-col">
+          <aside className="lg:col-span-3 xl:col-span-2 border-b lg:border-b-0 lg:border-r border-slate-800/80 bg-[#0A1120] flex flex-col max-h-52 lg:max-h-none min-w-0">
             <div className="px-3 py-2.5 border-b border-slate-800/80 flex items-center justify-between gap-2 text-xs">
               <span className="font-mono text-slate-300 truncate">{explorerDir}</span>
               <button
@@ -433,36 +450,42 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
           {/* Main Editor Surface */}
           <div className="lg:col-span-9 xl:col-span-10 flex flex-col bg-[#070D19] min-w-0">
             {/* Tabs Row */}
-            <div className="flex items-center overflow-x-auto border-b border-slate-800/80 bg-[#0B1324]">
+            <div className="flex items-center overflow-x-auto border-b border-slate-800/80 bg-[#0B1324] max-w-full">
               {tabs.map((tab) => {
                 const dirty = tab.content !== tab.savedContent;
                 return (
                   <div
                     key={tab.path}
-                    className={`flex items-center gap-2 px-3.5 py-2 border-r border-slate-800/80 text-xs cursor-pointer whitespace-nowrap ${
+                    className={`flex items-center border-r border-slate-800/80 text-xs whitespace-nowrap shrink-0 ${
                       activeTabPath === tab.path ? 'bg-[#070D19] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
                     }`}
-                    onClick={() => {
-                      setActiveTabPath(tab.path);
-                      onActiveFileChange(tab.path);
-                    }}
                   >
-                    <span className="font-mono">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTabPath(tab.path);
+                        onActiveFileChange(tab.path);
+                      }}
+                      className="px-3 py-2 font-mono text-left"
+                    >
                       {tab.name}
                       {dirty ? ' *' : ''}
-                    </span>
+                    </button>
                     <button
                       type="button"
                       aria-label={`Close ${tab.name}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setTabs((prev) => prev.filter((t) => t.path !== tab.path));
-                        if (activeTabPath === tab.path) {
-                          const rem = tabs.filter((t) => t.path !== tab.path);
-                          setActiveTabPath(rem[0]?.path ?? null);
-                        }
+                      onClick={() => {
+                        setTabs((prev) => {
+                          const remaining = prev.filter((t) => t.path !== tab.path);
+                          if (activeTabPath === tab.path) {
+                            const nextPath = remaining[0]?.path ?? null;
+                            setActiveTabPath(nextPath);
+                            onActiveFileChange(nextPath);
+                          }
+                          return remaining;
+                        });
                       }}
-                      className="text-slate-500 hover:text-slate-200"
+                      className="pr-2.5 pl-0.5 py-2 text-slate-500 hover:text-slate-200"
                     >
                       <X className="w-3 h-3" />
                     </button>
@@ -526,6 +549,19 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                       spellCheck={false}
                       value={activeTab.content}
                       onChange={(e) => updateActiveContent(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Tab') {
+                          e.preventDefault();
+                          const el = e.currentTarget;
+                          const start = el.selectionStart;
+                          const end = el.selectionEnd;
+                          const next = `${activeTab.content.slice(0, start)}  ${activeTab.content.slice(end)}`;
+                          updateActiveContent(next);
+                          requestAnimationFrame(() => {
+                            el.selectionStart = el.selectionEnd = start + 2;
+                          });
+                        }
+                      }}
                       className="flex-1 p-3 bg-transparent text-slate-100 font-mono text-xs leading-6 resize-none focus:outline-none min-h-[420px] whitespace-pre"
                     />
                   </div>
@@ -626,13 +662,13 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 {hexPath} {hexData ? `· ${formatBytes(hexData.totalSize)} total · showing ${hexData.bytes.length} bytes` : ''}
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs w-full sm:w-auto">
               <input
                 type="text"
                 aria-label="Binary file workspace path"
                 value={hexPath}
                 onChange={(e) => setHexPath(e.target.value)}
-                className="px-2.5 py-1.5 rounded-lg bg-[#0E172A] border border-slate-800 font-mono text-slate-200 w-64"
+                className="px-2.5 py-1.5 rounded-lg bg-[#0E172A] border border-slate-800 font-mono text-slate-200 w-full sm:w-64 min-w-0"
               />
               <input
                 type="number"
@@ -647,7 +683,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               <button
                 type="button"
                 onClick={() => loadHexSlice(hexPath, Number(hexOffsetInput) || 0)}
-                className="px-3 py-1.5 rounded-lg bg-cyan-500 text-slate-950 font-semibold"
+                className="px-3 py-1.5 rounded-lg bg-cyan-500 text-slate-950 font-semibold whitespace-nowrap"
               >
                 Load Bytes
               </button>
@@ -810,7 +846,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               value={registryFilter}
               onChange={(e) => setRegistryFilter(e.target.value)}
               placeholder="Filter by language or category..."
-              className="px-3 py-1.5 rounded-lg bg-[#0E172A] border border-slate-800 text-xs text-slate-200 w-64"
+              className="px-3 py-1.5 rounded-lg bg-[#0E172A] border border-slate-800 text-xs text-slate-200 w-full sm:w-64"
             />
           </div>
           <div className="bg-[#0E172A] border border-slate-800 rounded-xl overflow-x-auto">

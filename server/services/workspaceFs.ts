@@ -495,20 +495,32 @@ export async function createEntry(parentRelPath: string, name: string, type: 'fi
 }
 
 export async function renameEntry(relativePath: string, newName: string): Promise<string> {
-  if (!newName || newName.includes('/') || newName.includes('\\')) {
+  if (!newName || newName.includes('/') || newName.includes('\\') || newName === '.' || newName === '..') {
     throw new Error('Invalid new name');
   }
   const absOld = resolveSafePath(relativePath);
-  const absNew = resolveSafePath(path.join(path.dirname(toRelativeWorkspacePath(absOld)), newName));
+  if (absOld === WORKSPACE_ROOT) throw new Error('Cannot rename workspace root');
+  const absNew = resolveSafePath(toRelativeWorkspacePath(path.join(path.dirname(absOld), newName)));
+  if (absOld === absNew) return toRelativeWorkspacePath(absNew);
   await fs.rename(absOld, absNew);
   return toRelativeWorkspacePath(absNew);
 }
 
 export async function copyOrMoveEntry(sourceRel: string, destDirRel: string, mode: 'copy' | 'move'): Promise<string> {
   const absSrc = resolveSafePath(sourceRel);
+  if (absSrc === WORKSPACE_ROOT) throw new Error('Cannot copy or move workspace root');
   const absDestDir = resolveSafePath(destDirRel);
+  const destStat = await fs.stat(absDestDir);
+  if (!destStat.isDirectory()) throw new Error('Destination must be a directory');
   const destAbs = path.join(absDestDir, path.basename(absSrc));
   resolveSafePath(toRelativeWorkspacePath(destAbs));
+
+  if (destAbs === absSrc) {
+    throw new Error('Source and destination paths are identical');
+  }
+  if (destAbs.startsWith(absSrc + path.sep)) {
+    throw new Error('Cannot copy or move a folder into itself');
+  }
 
   if (mode === 'move') {
     await fs.rename(absSrc, destAbs);
@@ -609,7 +621,7 @@ export async function searchWorkspace(
     }
     for (const item of items) {
       if (results.length >= 100) break;
-      if (item.name === 'recycle_bin' || item.name === 'checkpoints' || item.name === 'node_modules') continue;
+      if (item.name.startsWith('.') || item.name === 'recycle_bin' || item.name === 'checkpoints' || item.name === 'working_copies' || item.name === 'node_modules') continue;
       const full = path.join(dir, item.name);
       const rel = toRelativeWorkspacePath(full);
       if (item.name.toLowerCase().includes(lowerQ)) {

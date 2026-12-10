@@ -401,7 +401,9 @@ export default function App() {
                     aria-current={isActive ? 'page' : undefined}
                     title={sidebarCollapsed && !isMobileDrawer ? item.label : undefined}
                     onClick={() => navigate(item.id)}
-                    className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-xs font-medium transition-colors ${
+                    className={`w-full flex items-center py-2 rounded-md text-xs font-medium transition-colors ${
+                      sidebarCollapsed && !isMobileDrawer ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                    } ${
                       isActive
                         ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
                         : 'text-slate-300 hover:bg-slate-800/70 hover:text-slate-100 border border-transparent'
@@ -432,7 +434,7 @@ export default function App() {
   return (
     <div className="min-h-screen h-screen w-full bg-[#070D19] text-slate-100 flex overflow-hidden">
       {/* Desktop Persistent Sidebar */}
-      <aside className={`hidden lg:block shrink-0 transition-all duration-150 ${sidebarCollapsed ? 'w-[60px]' : 'w-[248px]'}`}>
+      <aside className={`hidden lg:block shrink-0 ${sidebarCollapsed ? 'w-[60px]' : 'w-[248px]'}`}>
         {renderSidebarContent(false)}
       </aside>
 
@@ -509,6 +511,7 @@ export default function App() {
 
           {destination === 'files' && (
             <FileManagerView
+              initialDualPane={dualPaneDefault}
               bookmarks={bookmarks}
               onAddBookmark={handleAddBookmark}
               onRemoveBookmark={handleRemoveBookmark}
@@ -519,6 +522,7 @@ export default function App() {
                 navigate('archive');
               }}
               onOpenInApk={(p) => handleOpenInApk(p, 'workshop')}
+              onWorkspaceMutated={() => void refreshOverview()}
               onNotify={notify}
             />
           )}
@@ -530,6 +534,7 @@ export default function App() {
               runtimes={overview?.runtimes || []}
               onActiveFileChange={setActiveFile}
               onAskAiAboutFile={(path) => handleAskAi(`Inspect ${path} and suggest concrete fixes or improvements.`)}
+              onWorkspaceMutated={() => void refreshOverview()}
               onNotify={notify}
             />
           )}
@@ -541,6 +546,7 @@ export default function App() {
               onModeSwitch={(m) => navigate(m === 'explorer' ? 'apk-explorer' : 'apk-workshop')}
               onOpenInHex={(p) => handleOpenInCodeStudio(p, 'hex')}
               onAskAiAboutTrace={handleAskAi}
+              onWorkspaceMutated={() => void refreshOverview()}
               onNotify={notify}
             />
           )}
@@ -552,6 +558,7 @@ export default function App() {
               activeProject={activeProject}
               onPatchApplied={() => void refreshOverview()}
               onAuditCompleted={handleAuditCompleted}
+              onModelChanged={handleModelChanged}
               onNotify={notify}
             />
           )}

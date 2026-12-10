@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeftRight,
@@ -24,6 +24,7 @@ import type { FileEntry, FileProperties, RecycleBinEntry, UserBookmark } from '.
 import { api, formatBytes } from '../services/api';
 
 interface FileManagerViewProps {
+  initialDualPane?: boolean;
   bookmarks: UserBookmark[];
   onAddBookmark: (label: string, path: string, kind: 'folder' | 'file' | 'apk') => void;
   onRemoveBookmark: (id: string) => void;
@@ -31,6 +32,7 @@ interface FileManagerViewProps {
   onOpenInHex: (path: string) => void;
   onOpenInArchive: (path: string) => void;
   onOpenInApk: (path: string) => void;
+  onWorkspaceMutated?: () => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
 
@@ -59,6 +61,7 @@ const initialPane = (path: string): PaneState => ({
 });
 
 export const FileManagerView: React.FC<FileManagerViewProps> = ({
+  initialDualPane = true,
   bookmarks,
   onAddBookmark,
   onRemoveBookmark,
@@ -66,11 +69,19 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
   onOpenInHex,
   onOpenInArchive,
   onOpenInApk,
+  onWorkspaceMutated,
   onNotify,
 }) => {
-  const [dualPane, setDualPane] = useState(true);
+  const [dualPane, setDualPane] = useState(initialDualPane);
   const [leftPane, setLeftPane] = useState<PaneState>(() => initialPane('projects'));
   const [rightPane, setRightPane] = useState<PaneState>(() => initialPane('apks'));
+  const paneRef = useRef<{ left: PaneState; right: PaneState }>({
+    left: leftPane,
+    right: rightPane,
+  });
+  paneRef.current.left = leftPane;
+  paneRef.current.right = rightPane;
+
   const [activeSide, setActiveSide] = useState<'left' | 'right'>('left');
 
   const [showRecycle, setShowRecycle] = useState(false);
@@ -87,35 +98,58 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
     { path: string; name: string; isDirectory: boolean; matchLine?: number; snippet?: string }[] | null
   >(null);
 
+  useEffect(() => {
+    setDualPane(initialDualPane);
+  }, [initialDualPane]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (newItemModal) setNewItemModal(null);
+      else if (renameTarget) setRenameTarget(null);
+      else if (properties) setProperties(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [newItemModal, renameTarget, properties]);
+
   const loadPane = useCallback(
     async (side: 'left' | 'right', targetPath?: string, overrides?: Partial<PaneState>) => {
       const setter = side === 'left' ? setLeftPane : setRightPane;
-      let currentSnapshot: PaneState | null = null;
-      setter((prev) => {
-        const merged: PaneState = { ...prev, ...overrides, path: targetPath ?? prev.path, loading: true };
-        currentSnapshot = merged;
-        return merged;
-      });
-      // Read snapshot from merged params
-      const resolvedSnapshot = currentSnapshot as PaneState | null;
-      const reqPath = targetPath ?? resolvedSnapshot?.path ?? '';
-      const snap: PaneState = resolvedSnapshot ?? initialPane(reqPath);
+      const base = paneRef.current[side];
+      const snap: PaneState = {
+        ...base,
+        ...overrides,
+        path: targetPath ?? overrides?.path ?? base.path,
+        loading: true,
+      };
+      paneRef.current[side] = snap;
+      setter(snap);
+      const reqPath = snap.path === '/' ? '' : snap.path;
       try {
-        const res = await api.listFiles(reqPath === '/' ? '' : reqPath, {
+        const res = await api.listFiles(reqPath, {
           hidden: snap.showHidden,
           sortBy: snap.sortBy,
           sortDir: snap.sortDir,
           filter: snap.filter,
         });
-        setter((prev) => ({
-          ...prev,
-          path: res.path,
-          parentPath: res.parentPath,
-          entries: res.entries,
-          loading: false,
-        }));
+        setter((prev) => {
+          const next: PaneState = {
+            ...prev,
+            path: res.path,
+            parentPath: res.parentPath,
+            entries: res.entries,
+            loading: false,
+          };
+          paneRef.current[side] = next;
+          return next;
+        });
       } catch (err) {
-        setter((prev) => ({ ...prev, loading: false }));
+        setter((prev) => {
+          const next = { ...prev, loading: false };
+          paneRef.current[side] = next;
+          return next;
+        });
         onNotify(err instanceof Error ? err.message : 'Failed to list directory', 'error');
       }
     },
@@ -123,8 +157,8 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
   );
 
   useEffect(() => {
-    loadPane('left', 'projects');
-    loadPane('right', 'apks');
+    void loadPane('left', 'projects');
+    void loadPane('right', 'apks');
   }, [loadPane]);
 
   const loadRecycle = async () => {
@@ -155,13 +189,14 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newItemModal || !newItemName.trim()) return;
-    const pane = newItemModal.side === 'left' ? leftPane : rightPane;
+    const pane = paneRef.current[newItemModal.side];
     try {
       await api.createEntry(pane.path === '/' ? '' : pane.path, newItemName.trim(), newItemModal.type);
       onNotify(`Created ${newItemModal.type} "${newItemName.trim()}"`);
       setNewItemModal(null);
       setNewItemName('');
       loadPane(newItemModal.side, pane.path);
+      onWorkspaceMutated?.();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Creation failed', 'error');
     }
@@ -177,6 +212,7 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
       setRenameTarget(null);
       setRenameValue('');
       loadPane(side);
+      onWorkspaceMutated?.();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Rename failed', 'error');
     }
@@ -187,29 +223,32 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
       await api.deleteEntry(entry.path, false);
       onNotify(`Moved "${entry.name}" to Recycle Bin`);
       loadPane(side);
+      onWorkspaceMutated?.();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Delete failed', 'error');
     }
   };
 
   const handleTransferToOpposite = async (fromSide: 'left' | 'right', entry: FileEntry, mode: 'copy' | 'move') => {
-    const destPane = fromSide === 'left' ? rightPane : leftPane;
+    const destPane = paneRef.current[fromSide === 'left' ? 'right' : 'left'];
     try {
       await api.transferEntry(entry.path, destPane.path === '/' ? '' : destPane.path, mode);
       onNotify(`${mode === 'copy' ? 'Copied' : 'Moved'} "${entry.name}" to ${destPane.path}`);
       loadPane('left');
       loadPane('right');
+      onWorkspaceMutated?.();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Transfer failed', 'error');
     }
   };
 
   const handleUpload = async (side: 'left' | 'right', file: File) => {
-    const pane = side === 'left' ? leftPane : rightPane;
+    const pane = paneRef.current[side];
     try {
       const res = await api.uploadFile(file, pane.path === '/' ? '' : pane.path);
       onNotify(`Uploaded ${file.name} (${formatBytes(res.size)})`);
       loadPane(side);
+      onWorkspaceMutated?.();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Upload failed', 'error');
     }
@@ -325,14 +364,14 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
         </div>
 
         {/* Filter & Sort Row */}
-        <div className="px-4 py-2 border-b border-slate-800/70 flex items-center gap-2 text-xs">
+        <div className="px-4 py-2 border-b border-slate-800/70 flex flex-wrap items-center gap-2 text-xs">
           <input
             type="text"
             aria-label={`Filter ${side} directory`}
             value={pane.filter}
             onChange={(e) => loadPane(side, pane.path, { filter: e.target.value })}
             placeholder="Filter current folder..."
-            className="flex-1 bg-[#070D19] border border-slate-800 rounded-md px-2.5 py-1 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+            className="flex-1 min-w-[140px] bg-[#070D19] border border-slate-800 rounded-md px-2.5 py-1 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
           />
           <select
             aria-label={`Sort ${side} pane`}
@@ -344,6 +383,26 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
             <option value="size">Size</option>
             <option value="modified">Modified</option>
           </select>
+          <button
+            type="button"
+            aria-label={`Sort direction ${pane.sortDir === 'asc' ? 'ascending' : 'descending'} for ${side} pane`}
+            onClick={() => loadPane(side, pane.path, { sortDir: pane.sortDir === 'asc' ? 'desc' : 'asc' })}
+            className="px-2 py-1 rounded-md bg-[#070D19] border border-slate-800 text-[11px] font-mono text-slate-300 hover:border-cyan-500/50 whitespace-nowrap"
+          >
+            {pane.sortDir === 'asc' ? 'Asc' : 'Desc'}
+          </button>
+          <button
+            type="button"
+            aria-pressed={pane.showHidden}
+            onClick={() => loadPane(side, pane.path, { showHidden: !pane.showHidden })}
+            className={`px-2 py-1 rounded-md border text-[11px] font-mono whitespace-nowrap ${
+              pane.showHidden
+                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                : 'bg-[#070D19] border-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Dotfiles
+          </button>
         </div>
 
         {/* File Rows */}
@@ -368,6 +427,14 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
               return (
                 <div
                   key={entry.path}
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleOpenEntry(side, entry);
+                    else if (e.key === ' ') {
+                      e.preventDefault();
+                      (side === 'left' ? setLeftPane : setRightPane)((prev) => ({ ...prev, selectedPath: entry.path }));
+                    }
+                  }}
                   onClick={() =>
                     (side === 'left' ? setLeftPane : setRightPane)((prev) => ({
                       ...prev,
@@ -508,9 +575,9 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
             Confined workspace filesystem with dual-pane transfers, SHA-256 checksums, bookmarks, and recoverable Recycle Bin.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2.5">
-          <form onSubmit={handleGlobalSearch} className="flex items-center gap-1.5">
-            <div className="relative">
+        <div className="flex flex-wrap items-center gap-2.5 w-full md:w-auto">
+          <form onSubmit={handleGlobalSearch} className="flex items-center gap-1.5 flex-1 sm:flex-none min-w-0">
+            <div className="relative flex-1 sm:flex-none min-w-0">
               <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
@@ -518,22 +585,22 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search files & content..."
-                className="pl-8 pr-3 py-1.5 w-52 bg-[#0E172A] border border-slate-800 rounded-lg text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+                className="pl-8 pr-3 py-1.5 w-full sm:w-52 bg-[#0E172A] border border-slate-800 rounded-lg text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
               />
             </div>
             <button
               type="submit"
-              className="px-3 py-1.5 rounded-lg bg-[#152238] border border-slate-700 text-xs font-medium text-slate-200 hover:border-cyan-500/50 whitespace-nowrap"
+              className="px-3 py-1.5 rounded-lg bg-[#152238] border border-slate-700 text-xs font-medium text-slate-200 hover:border-cyan-500/50 whitespace-nowrap shrink-0"
             >
               Search
             </button>
           </form>
 
-          <div className="flex items-center p-0.5 bg-[#0E172A] border border-slate-800 rounded-lg">
+          <div className="flex items-center p-0.5 bg-[#0E172A] border border-slate-800 rounded-lg shrink-0">
             <button
               type="button"
               onClick={() => setDualPane(false)}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1.5 ${
+              className={`px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap ${
                 !dualPane ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -543,7 +610,7 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
             <button
               type="button"
               onClick={() => setDualPane(true)}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1.5 ${
+              className={`px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap ${
                 dualPane ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -558,7 +625,7 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
               setShowRecycle(!showRecycle);
               if (!showRecycle) loadRecycle();
             }}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0E172A] border border-slate-800 text-xs font-medium text-slate-300 hover:border-cyan-500/50 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0E172A] border border-slate-800 text-xs font-medium text-slate-300 hover:border-cyan-500/50 whitespace-nowrap shrink-0"
           >
             <Trash2 className="w-3.5 h-3.5" />
             Recycle Bin
@@ -574,7 +641,11 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
             <div key={bm.id} className="inline-flex items-center gap-1 bg-[#0E172A] border border-slate-800 rounded-md px-2.5 py-1">
               <button
                 type="button"
-                onClick={() => loadPane(activeSide, bm.path === '/' ? '' : bm.path)}
+                onClick={() => {
+                  if (bm.kind === 'apk') onOpenInApk(bm.path);
+                  else if (bm.kind === 'file') onOpenInCodeStudio(bm.path);
+                  else loadPane(activeSide, bm.path === '/' ? '' : bm.path);
+                }}
                 className="text-slate-200 hover:text-cyan-300 font-mono"
               >
                 {bm.label}
@@ -680,11 +751,16 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
                   <button
                     type="button"
                     onClick={async () => {
-                      const res = await api.restoreRecycleBin(item.id);
-                      onNotify(`Restored to ${res.restoredPath}`);
-                      loadRecycle();
-                      loadPane('left');
-                      loadPane('right');
+                      try {
+                        const res = await api.restoreRecycleBin(item.id);
+                        onNotify(`Restored to ${res.restoredPath}`);
+                        loadRecycle();
+                        loadPane('left');
+                        loadPane('right');
+                        onWorkspaceMutated?.();
+                      } catch (err) {
+                        onNotify(err instanceof Error ? err.message : 'Restore failed', 'error');
+                      }
                     }}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30"
                   >
@@ -714,7 +790,17 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
 
       {/* Create File/Folder Modal */}
       {newItemModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setNewItemModal(null);
+              setNewItemName('');
+            }
+          }}
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+        >
           <form onSubmit={handleCreateSubmit} className="bg-[#0E172A] border border-slate-700 rounded-xl p-5 w-full max-w-md space-y-4">
             <h3 className="text-base font-semibold text-slate-100">
               Create New {newItemModal.type === 'folder' ? 'Folder' : 'File'}
@@ -757,7 +843,14 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
 
       {/* Rename Modal */}
       {renameTarget && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setRenameTarget(null);
+          }}
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+        >
           <form onSubmit={handleRenameSubmit} className="bg-[#0E172A] border border-slate-700 rounded-xl p-5 w-full max-w-md space-y-4">
             <h3 className="text-base font-semibold text-slate-100">Rename "{renameTarget.entry.name}"</h3>
             <input
@@ -789,7 +882,14 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
 
       {/* File Properties & Checksums Modal */}
       {properties && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setProperties(null);
+          }}
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+        >
           <div className="bg-[#0E172A] border border-slate-700 rounded-xl p-5 w-full max-w-lg space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-slate-100">File Properties &amp; Checksums</h3>

@@ -21,6 +21,7 @@ interface ApkStudioViewProps {
   onModeSwitch: (mode: 'workshop' | 'explorer') => void;
   onOpenInHex: (path: string) => void;
   onAskAiAboutTrace: (prompt: string) => void;
+  onWorkspaceMutated?: () => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
 
@@ -30,6 +31,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
   onModeSwitch,
   onOpenInHex,
   onAskAiAboutTrace,
+  onWorkspaceMutated,
   onNotify,
 }) => {
   const [apkList, setApkList] = useState<{ path: string; name: string; size: number; modifiedAt: string }[]>([]);
@@ -108,6 +110,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
       setTrace(null);
       setSelectedNode(null);
       await loadApks();
+      onWorkspaceMutated?.();
       onNotify(`Imported and analyzed ${file.name}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'APK upload failed', 'error');
@@ -145,6 +148,8 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
         signerAlias.trim() || 'aimanager-dev-key',
       );
       setRepackageResult(res);
+      await loadApks();
+      onWorkspaceMutated?.();
       onNotify(`Rebuilt signed working copy at ${res.outputPath}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Repackaging failed', 'error');
