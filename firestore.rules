@@ -1,0 +1,136 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'activeModel', 'dualPaneDefault', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'displayName', 'activeModel', 'dualPaneDefault', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.displayName is string
+        && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.activeModel is string
+        && data.activeModel.size() >= 3 && data.activeModel.size() <= 80
+        && data.dualPaneDefault is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBookmark(data, userId) {
+      return data.keys().hasAll(['ownerId', 'label', 'path', 'kind', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'label', 'path', 'kind', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.label is string
+        && data.label.size() >= 1 && data.label.size() <= 100
+        && data.path is string
+        && data.path.size() >= 1 && data.path.size() <= 300
+        && data.kind is string
+        && data.kind in ['folder', 'file', 'apk']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditRecord(data, userId) {
+      return data.keys().hasAll(['ownerId', 'targetPath', 'modelUsed', 'summary', 'findingCount', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'targetPath', 'modelUsed', 'summary', 'findingCount', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.targetPath is string
+        && data.targetPath.size() >= 1 && data.targetPath.size() <= 240
+        && data.modelUsed is string
+        && data.modelUsed.size() >= 3 && data.modelUsed.size() <= 80
+        && data.summary is string
+        && data.summary.size() >= 1 && data.summary.size() <= 1500
+        && data.findingCount is int
+        && data.findingCount >= 0 && data.findingCount <= 500
+        && data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'activeModel', 'dualPaneDefault', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isOwner(userId) && isValidId(userId);
+
+      match /bookmarks/{bookmarkId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(bookmarkId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(bookmarkId)
+          && isValidBookmark(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if isVerifiedUser()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(bookmarkId)
+          && isValidBookmark(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'path', 'kind']);
+        allow delete: if isVerifiedUser() && isOwner(userId) && isValidId(userId) && isValidId(bookmarkId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /audits/{auditId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(auditId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(auditId)
+          && isValidAuditRecord(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isVerifiedUser() && isOwner(userId) && isValidId(userId) && isValidId(auditId) && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

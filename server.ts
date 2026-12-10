@@ -1,0 +1,615 @@
+import express from 'express';
+import multer from 'multer';
+import path from 'node:path';
+import fs from 'node:fs/promises';
+import { createServer as createViteServer } from 'vite';
+import { createTwoFilesPatch } from 'diff';
+import {
+  APKS_DIR,
+  analyzeStorage,
+  copyOrMoveEntry,
+  createCheckpoint,
+  createEntry,
+  deleteToRecycleBin,
+  ensureWorkspaceInitialized,
+  getFileProperties,
+  listCheckpoints,
+  listDirectory,
+  listRecycleBin,
+  patchHexBytes,
+  purgeRecycleBin,
+  readHexSlice,
+  readTextFile,
+  renameEntry,
+  resolveSafePath,
+  restoreFromRecycleBin,
+  rollbackCheckpoint,
+  searchWorkspace,
+  toRelativeWorkspacePath,
+  writeTextFile,
+} from './server/services/workspaceFs';
+import {
+  ARCHIVE_FORMAT_SUPPORT,
+  createZipArchive,
+  extractArchive,
+  inspectArchive,
+} from './server/services/archiveEngine';
+import {
+  analyzeApkFile,
+  ensureSampleApkExists,
+  listWorkspaceApks,
+  repackageAndSignApk,
+  traceLayoutElementToCode,
+} from './server/services/apkEngine';
+import {
+  detectHostRuntimes,
+  executeWorkspaceFile,
+  getExecutionHistory,
+  inspectProjectBuildCapabilities,
+  runConfinedTerminalCommand,
+} from './server/services/executionEngine';
+import {
+  checkModelAvailability,
+  createStagedPatch,
+  getSelectedModel,
+  getWorkspaceOverviewStats,
+  listAuditReports,
+  listStagedPatches,
+  resolveStagedPatch,
+  runGeminiAgentTurn,
+  runStructuredProjectAudit,
+  setSelectedModel,
+} from './server/services/geminiAgent';
+
+const PORT = Number(process.env.PORT) || 3000;
+const app = express();
+app.use(express.json({ limit: '15mb' }));
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 80 * 1024 * 1024 },
+});
+
+function handleApiError(res: express.Response, err: unknown, status = 400) {
+  const message = err instanceof Error ? err.message : String(err);
+  res.status(status).json({ error: message });
+}
+
+// ============================================================================
+// OVERVIEW & SYSTEM CAPABILITIES
+// ============================================================================
+app.get('/api/overview', async (_req, res) => {
+  try {
+    await ensureWorkspaceInitialized();
+    await ensureSampleApkExists();
+    const [stats, storage, runtimes] = await Promise.all([
+      getWorkspaceOverviewStats(),
+      analyzeStorage(),
+      detectHostRuntimes(),
+    ]);
+    res.json({
+      stats,
+      storage,
+      runtimes,
+      executionHistory: getExecutionHistory().slice(0, 6),
+      activeModel: getSelectedModel(),
+      apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
+    });
+  } catch (err) {
+    handleApiError(res, err, 500);
+  }
+});
+
+// ============================================================================
+// FILE MANAGER & HEX EDITOR ROUTES
+// ============================================================================
+app.get('/api/files/list', async (req, res) => {
+  try {
+    const dir = await listDirectory(String(req.query.path ?? ''), {
+      showHidden: req.query.hidden === 'true',
+      sortBy: (req.query.sortBy as 'name' | 'size' | 'modified') || 'name',
+      sortDir: (req.query.sortDir as 'asc' | 'desc') || 'asc',
+      filter: req.query.filter ? String(req.query.filter) : undefined,
+    });
+    res.json(dir);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/files/read', async (req, res) => {
+  try {
+    const result = await readTextFile(String(req.query.path ?? ''));
+    res.json(result);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/files/write', async (req, res) => {
+  try {
+    const { path: filePath, content } = req.body as { path?: string; content?: string };
+    if (!filePath || typeof content !== 'string') {
+      return res.status(400).json({ error: 'path and string content are required' });
+    }
+    const result = await writeTextFile(filePath, content);
+    res.json(result);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/files/create', async (req, res) => {
+  try {
+    const { parentPath, name, type, content } = req.body as {
+      parentPath?: string;
+      name?: string;
+      type?: 'file' | 'folder';
+      content?: string;
+    };
+    const created = await createEntry(parentPath ?? '', name ?? '', type ?? 'file', content ?? '');
+    res.json({ path: created });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/files/rename', async (req, res) => {
+  try {
+    const { path: targetPath, newName } = req.body as { path?: string; newName?: string };
+    const renamed = await renameEntry(targetPath ?? '', newName ?? '');
+    res.json({ path: renamed });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/files/transfer', async (req, res) => {
+  try {
+    const { sourcePath, destDir, mode } = req.body as {
+      sourcePath?: string;
+      destDir?: string;
+      mode?: 'copy' | 'move';
+    };
+    const result = await copyOrMoveEntry(sourcePath ?? '', destDir ?? '', mode === 'move' ? 'move' : 'copy');
+    res.json({ path: result });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/files/delete', async (req, res) => {
+  try {
+    const { path: targetPath, permanent } = req.body as { path?: string; permanent?: boolean };
+    const result = await deleteToRecycleBin(targetPath ?? '', Boolean(permanent));
+    res.json(result);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/files/properties', async (req, res) => {
+  try {
+    const props = await getFileProperties(String(req.query.path ?? ''));
+    res.json(props);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/files/search', async (req, res) => {
+  try {
+    const q = String(req.query.q ?? '').trim();
+    if (!q) return res.json({ matches: [] });
+    const matches = await searchWorkspace(q, String(req.query.path ?? ''), req.query.content === 'true');
+    res.json({ matches });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/files/hex', async (req, res) => {
+  try {
+    const offset = Number(req.query.offset ?? 0) || 0;
+    const length = Number(req.query.length ?? 512) || 512;
+    const slice = await readHexSlice(String(req.query.path ?? ''), offset, length);
+    res.json(slice);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/files/hex/patch', async (req, res) => {
+  try {
+    const { path: filePath, offset, bytes } = req.body as { path?: string; offset?: number; bytes?: number[] };
+    if (!filePath || !Array.isArray(bytes)) {
+      return res.status(400).json({ error: 'path and bytes array required' });
+    }
+    const result = await patchHexBytes(filePath, Number(offset ?? 0), bytes);
+    res.json(result);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/files/compare', async (req, res) => {
+  try {
+    const { leftPath, rightPath } = req.body as { leftPath?: string; rightPath?: string };
+    const [left, right] = await Promise.all([readTextFile(leftPath ?? ''), readTextFile(rightPath ?? '')]);
+    const unifiedDiff = createTwoFilesPatch(left.path, right.path, left.content, right.content, 'Left', 'Right');
+    res.json({ left, right, unifiedDiff });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/files/upload', upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+    const targetDir = String(req.body.targetDir ?? 'projects');
+    const safeName = path.basename(req.file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const destAbs = resolveSafePath(path.posix.join(targetDir, safeName));
+    await fs.mkdir(path.dirname(destAbs), { recursive: true });
+    await fs.writeFile(destAbs, req.file.buffer);
+    res.json({ path: toRelativeWorkspacePath(destAbs), size: req.file.size });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/files/download', async (req, res) => {
+  try {
+    const abs = resolveSafePath(String(req.query.path ?? ''));
+    res.download(abs);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/recycle-bin', async (_req, res) => {
+  try {
+    res.json({ entries: await listRecycleBin() });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/recycle-bin/restore', async (req, res) => {
+  try {
+    const restored = await restoreFromRecycleBin(String(req.body.id ?? ''));
+    res.json({ restoredPath: restored });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/recycle-bin/purge', async (req, res) => {
+  try {
+    await purgeRecycleBin(req.body.id ? String(req.body.id) : undefined);
+    res.json({ ok: true });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/storage/analyze', async (_req, res) => {
+  try {
+    res.json(await analyzeStorage());
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+// Safe Live Web Preview static route for workspace HTML/CSS/JS projects
+app.get('/api/preview/{*filePath}', async (req, res) => {
+  try {
+    const rawParam = (req.params as Record<string, string | string[]>).filePath;
+    const rel = Array.isArray(rawParam) ? rawParam.join('/') : String(rawParam ?? '');
+    const abs = resolveSafePath(rel);
+    res.sendFile(abs);
+  } catch (err) {
+    handleApiError(res, err, 404);
+  }
+});
+
+// ============================================================================
+// CHECKPOINTS & PROJECT LAB ROUTES
+// ============================================================================
+app.get('/api/checkpoints', async (_req, res) => {
+  try {
+    res.json({ checkpoints: await listCheckpoints() });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/checkpoints', async (req, res) => {
+  try {
+    const { projectPath, label, description } = req.body as {
+      projectPath?: string;
+      label?: string;
+      description?: string;
+    };
+    const cp = await createCheckpoint(projectPath ?? 'projects', label || 'Manual Checkpoint', description || '');
+    res.json({ checkpoint: cp });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/checkpoints/rollback', async (req, res) => {
+  try {
+    const cp = await rollbackCheckpoint(String(req.body.checkpointId ?? ''));
+    res.json({ checkpoint: cp });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+// ============================================================================
+// ARCHIVE MANAGER ROUTES
+// ============================================================================
+app.get('/api/archives/formats', (_req, res) => {
+  res.json({ formats: ARCHIVE_FORMAT_SUPPORT });
+});
+
+app.get('/api/archives/inspect', async (req, res) => {
+  try {
+    const inspection = await inspectArchive(String(req.query.path ?? ''));
+    res.json(inspection);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/archives/extract', async (req, res) => {
+  try {
+    const { archivePath, destDir } = req.body as { archivePath?: string; destDir?: string };
+    const result = await extractArchive(archivePath ?? '', destDir ?? 'projects/extracted');
+    res.json(result);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/archives/create', async (req, res) => {
+  try {
+    const { sourcePaths, outputPath, level } = req.body as {
+      sourcePaths?: string[];
+      outputPath?: string;
+      level?: 0 | 1 | 6 | 9;
+    };
+    if (!Array.isArray(sourcePaths) || sourcePaths.length === 0 || !outputPath) {
+      return res.status(400).json({ error: 'sourcePaths array and outputPath are required' });
+    }
+    const result = await createZipArchive(sourcePaths, outputPath, level ?? 6);
+    res.json(result);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+// ============================================================================
+// APK WORKSHOP & INTERACTIVE TAP-TO-CODE STUDIO ROUTES
+// ============================================================================
+app.get('/api/apk/list', async (_req, res) => {
+  try {
+    res.json({ apks: await listWorkspaceApks() });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/apk/upload', upload.single('apk'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'No APK file uploaded' });
+    await ensureWorkspaceInitialized();
+    const safeName = path.basename(req.file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const finalName = safeName.toLowerCase().endsWith('.apk') ? safeName : `${safeName}.apk`;
+    const destAbs = path.join(APKS_DIR, finalName);
+    await fs.writeFile(destAbs, req.file.buffer);
+    const rel = toRelativeWorkspacePath(destAbs);
+    const report = await analyzeApkFile(rel);
+    res.json({ path: rel, report });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/apk/analyze', async (req, res) => {
+  try {
+    const apkPath = String(req.body.apkPath ?? '');
+    const report = await analyzeApkFile(apkPath);
+    res.json({ report });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/apk/trace', (req, res) => {
+  try {
+    const { apkId, layoutFile, nodeId } = req.body as { apkId?: string; layoutFile?: string; nodeId?: string };
+    const trace = traceLayoutElementToCode(apkId ?? '', layoutFile ?? '', nodeId ?? '');
+    res.json({ trace });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/apk/repackage', async (req, res) => {
+  try {
+    const { apkId, modifications, signerAlias } = req.body as {
+      apkId?: string;
+      modifications?: { entryPath: string; content: string }[];
+      signerAlias?: string;
+    };
+    const result = await repackageAndSignApk(apkId ?? '', modifications ?? [], signerAlias || 'aimanager-dev-key');
+    res.json(result);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+// ============================================================================
+// EXECUTION ENGINE, BUILD CENTER & TERMINAL ROUTES
+// ============================================================================
+app.get('/api/runtimes', async (req, res) => {
+  try {
+    const runtimes = await detectHostRuntimes(req.query.refresh === 'true');
+    res.json({ runtimes, history: getExecutionHistory() });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/execute/file', async (req, res) => {
+  try {
+    const result = await executeWorkspaceFile(String(req.body.filePath ?? ''));
+    res.json({ result });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/terminal/run', async (req, res) => {
+  try {
+    const { command, cwd } = req.body as { command?: string; cwd?: string };
+    const result = await runConfinedTerminalCommand(command ?? '', cwd ?? '');
+    res.json({ result });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/build/inspect', async (req, res) => {
+  try {
+    const info = await inspectProjectBuildCapabilities(String(req.query.path ?? 'projects/pulse-web-app'));
+    res.json(info);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+// ============================================================================
+// GEMINI AI AGENT, MODEL VERIFICATION, AUDITS & LIVE CHANGE VIEW ROUTES
+// ============================================================================
+app.get('/api/gemini/status', async (req, res) => {
+  try {
+    const model = req.query.model ? String(req.query.model) : getSelectedModel();
+    const status = await checkModelAvailability(model);
+    res.json(status);
+  } catch (err) {
+    handleApiError(res, err, 500);
+  }
+});
+
+app.post('/api/gemini/model', (req, res) => {
+  try {
+    const updated = setSelectedModel(String(req.body.model ?? ''));
+    res.json({ activeModel: updated });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/gemini/chat', async (req, res) => {
+  try {
+    const { prompt, history, activeContext } = req.body as {
+      prompt?: string;
+      history?: { role: 'user' | 'assistant'; content: string }[];
+      activeContext?: { activeFile?: string; activeProject?: string; activeApk?: string };
+    };
+    if (!prompt?.trim()) return res.status(400).json({ error: 'Prompt is required' });
+    const result = await runGeminiAgentTurn({ prompt, history, activeContext });
+    res.json(result);
+  } catch (err) {
+    handleApiError(res, err, 502);
+  }
+});
+
+app.post('/api/gemini/audit', async (req, res) => {
+  try {
+    const targetPath = String(req.body.targetPath ?? 'projects/pulse-web-app');
+    const report = await runStructuredProjectAudit(targetPath);
+    res.json({ report });
+  } catch (err) {
+    handleApiError(res, err, 502);
+  }
+});
+
+app.get('/api/gemini/audits', (_req, res) => {
+  res.json({ audits: listAuditReports() });
+});
+
+app.get('/api/patches', (_req, res) => {
+  res.json({ patches: listStagedPatches() });
+});
+
+app.post('/api/patches/stage', async (req, res) => {
+  try {
+    const { filePath, modifiedContent, title, explanation, source } = req.body as {
+      filePath?: string;
+      modifiedContent?: string;
+      title?: string;
+      explanation?: string;
+      source?: 'gemini-agent' | 'apk-studio' | 'manual';
+    };
+    if (!filePath || typeof modifiedContent !== 'string') {
+      return res.status(400).json({ error: 'filePath and modifiedContent are required' });
+    }
+    const patch = await createStagedPatch({
+      filePath,
+      modifiedContent,
+      title: title || `Edit ${path.basename(filePath)}`,
+      explanation: explanation || 'Staged in isolated working copy for review.',
+      source: source || 'manual',
+    });
+    res.json({ patch });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/patches/:id/:action', async (req, res) => {
+  try {
+    const action = req.params.action as 'apply' | 'reject' | 'revert';
+    if (!['apply', 'reject', 'revert'].includes(action)) {
+      return res.status(400).json({ error: 'Invalid patch action' });
+    }
+    const result = await resolveStagedPatch(req.params.id, action);
+    res.json(result);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+// ============================================================================
+// SERVER STARTUP (VITE MIDDLEWARE IN DEV / STATIC IN PROD)
+// ============================================================================
+async function startServer() {
+  await ensureWorkspaceInitialized();
+  await ensureSampleApkExists();
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('{*path}', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`AI Manager workstation listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start AI Manager server:', err);
+  process.exit(1);
+});

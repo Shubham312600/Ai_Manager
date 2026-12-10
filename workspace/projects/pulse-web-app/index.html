@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Pulse Telemetry Preview</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="top">
+        <span class="kicker">Live Preview Sandbox</span>
+        <h1>Pulse Metric Inspector</h1>
+        <p class="sub">Edit HTML, CSS, or JavaScript in Code Studio and reload preview to verify changes.</p>
+      </header>
+      <section class="grid">
+        <article class="metric">
+          <span class="label">Build Pipeline</span>
+          <strong id="status-val">Ready</strong>
+        </article>
+        <article class="metric">
+          <span class="label">Active Tasks</span>
+          <strong id="counter-val">3</strong>
+        </article>
+      </section>
+      <div class="actions">
+        <button id="btn-increment" type="button">Add Task</button>
+        <button id="btn-reset" type="button" class="secondary">Reset</button>
+      </div>
+    </main>
+    <script src="./app.js"></script>
+  </body>
+</html>

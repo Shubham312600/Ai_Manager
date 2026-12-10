@@ -1,0 +1,635 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import type { User } from 'firebase/auth';
+import {
+  Archive,
+  ChevronLeft,
+  ChevronRight,
+  Cloud,
+  Code2,
+  Crosshair,
+  FolderOpen,
+  History,
+  Home,
+  Menu,
+  Network,
+  Package,
+  Puzzle,
+  Settings,
+  Sparkles,
+  Terminal,
+  Wrench,
+  X,
+} from 'lucide-react';
+import type {
+  DestinationId,
+  DetectedRuntime,
+  ExecutionResult,
+  FileEntry,
+  ProjectAuditReport,
+  StorageBreakdown,
+  UserBookmark,
+} from './types/workstation';
+import { api } from './services/api';
+import {
+  connectGoogleDrive,
+  deleteCloudBookmark,
+  disconnectGoogleDrive,
+  fetchCloudBookmarks,
+  getDriveAccessToken,
+  saveCloudAuditSummary,
+  saveCloudBookmark,
+  signInWithGoogleAccount,
+  signOutAccount,
+  subscribeAuth,
+  syncUserProfile,
+  testFirestoreConnection,
+} from './services/firebaseClient';
+import { HomeDashboard } from './components/HomeDashboard';
+import { FileManagerView } from './components/FileManagerView';
+import { CodeStudioView } from './components/CodeStudioView';
+import { ApkStudioView } from './components/ApkStudioView';
+import { AiAgentView } from './components/AiAgentView';
+import { BuildTerminalLabView } from './components/BuildTerminalLabView';
+import { ArchiveCloudView } from './components/ArchiveCloudView';
+import { SystemSettingsView } from './components/SystemSettingsView';
+
+interface NavGroup {
+  label: string;
+  items: { id: DestinationId; label: string; icon: React.ComponentType<{ className?: string }> }[];
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    label: 'Workspace',
+    items: [
+      { id: 'home', label: 'Home', icon: Home },
+      { id: 'files', label: 'File Manager', icon: FolderOpen },
+      { id: 'archive', label: 'Archive Manager', icon: Archive },
+    ],
+  },
+  {
+    label: 'Engineering',
+    items: [
+      { id: 'code', label: 'Code Studio', icon: Code2 },
+      { id: 'ai', label: 'AI Assistant', icon: Sparkles },
+      { id: 'lab', label: 'Live Project Lab', icon: History },
+      { id: 'build', label: 'Build Center', icon: Wrench },
+      { id: 'terminal', label: 'Terminal', icon: Terminal },
+    ],
+  },
+  {
+    label: 'APK Studio',
+    items: [
+      { id: 'apk-workshop', label: 'APK Workshop', icon: Package },
+      { id: 'apk-explorer', label: 'APK Explorer', icon: Crosshair },
+    ],
+  },
+  {
+    label: 'Cloud & System',
+    items: [
+      { id: 'drive', label: 'Google Drive', icon: Cloud },
+      { id: 'network', label: 'Network Storage', icon: Network },
+      { id: 'plugins', label: 'Plugins', icon: Puzzle },
+      { id: 'settings', label: 'Settings', icon: Settings },
+    ],
+  },
+];
+
+const LOCAL_BOOKMARKS_KEY = 'ai_manager_bookmarks_v1';
+
+const DEFAULT_BOOKMARKS: UserBookmark[] = [
+  { id: 'bm_pulse', label: 'Pulse Web App', path: 'projects/pulse-web-app', kind: 'folder', createdAt: new Date().toISOString() },
+  { id: 'bm_scripts', label: 'Script Lab', path: 'projects/script-lab', kind: 'folder', createdAt: new Date().toISOString() },
+  { id: 'bm_apk', label: 'FieldOps Sample APK', path: 'apks/fieldops_sample_v1.apk', kind: 'apk', createdAt: new Date().toISOString() },
+];
+
+export default function App() {
+  const [destination, setDestination] = useState<DestinationId>('home');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Shared workstation context
+  const [overview, setOverview] = useState<{
+    stats: {
+      projectCount: number;
+      projects: FileEntry[];
+      apkCount: number;
+      apks: { path: string; name: string; size: number; modifiedAt: string }[];
+      checkpointCount: number;
+      pendingPatches: number;
+      auditCount: number;
+      latestAudit: ProjectAuditReport | null;
+    };
+    storage: StorageBreakdown;
+    runtimes: DetectedRuntime[];
+    executionHistory: ExecutionResult[];
+    activeModel: string;
+    apiKeyConfigured: boolean;
+  } | null>(null);
+  const [loadingOverview, setLoadingOverview] = useState(true);
+
+  const [activeProject, setActiveProject] = useState('projects/pulse-web-app');
+  const [activeFile, setActiveFile] = useState<string | null>('projects/pulse-web-app/index.html');
+  const [codeStudioMode, setCodeStudioMode] = useState<'editor' | 'preview' | 'hex' | 'compare' | 'registry'>('editor');
+  const [activeApkPath, setActiveApkPath] = useState<string | null>('apks/fieldops_sample_v1.apk');
+  const [activeArchivePath, setActiveArchivePath] = useState<string | null>('apks/fieldops_sample_v1.apk');
+  const [aiInitialPrompt, setAiInitialPrompt] = useState<string | null>(null);
+  const [dualPaneDefault, setDualPaneDefault] = useState(true);
+
+  // Cloud Auth, Drive & Bookmarks
+  const [user, setUser] = useState<User | null>(null);
+  const [firestoreOnline, setFirestoreOnline] = useState(true);
+  const [driveToken, setDriveToken] = useState<string | null>(getDriveAccessToken());
+  const [bookmarks, setBookmarks] = useState<UserBookmark[]>(() => {
+    try {
+      const saved = localStorage.getItem(LOCAL_BOOKMARKS_KEY);
+      return saved ? (JSON.parse(saved) as UserBookmark[]) : DEFAULT_BOOKMARKS;
+    } catch {
+      return DEFAULT_BOOKMARKS;
+    }
+  });
+
+  // Toast notification
+  const [toast, setToast] = useState<{ id: number; message: string; tone: 'info' | 'error' } | null>(null);
+
+  const notify = useCallback((message: string, tone: 'info' | 'error' = 'info') => {
+    const id = Date.now();
+    setToast({ id, message, tone });
+    window.setTimeout(() => {
+      setToast((curr) => (curr && curr.id === id ? null : curr));
+    }, 4500);
+  }, []);
+
+  const refreshOverview = useCallback(async () => {
+    setLoadingOverview(true);
+    try {
+      const data = await api.getOverview();
+      setOverview(data);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to load workstation overview', 'error');
+    } finally {
+      setLoadingOverview(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void refreshOverview();
+    void testFirestoreConnection().then(setFirestoreOnline);
+    const unsub = subscribeAuth((authUser) => {
+      setUser(authUser);
+      if (!authUser) {
+        setDriveToken(null);
+      } else {
+        void fetchCloudBookmarks(authUser.uid)
+          .then((cloudBms) => {
+            if (cloudBms.length > 0) setBookmarks(cloudBms);
+          })
+          .catch(() => {
+            // Keep local bookmarks if Firestore read fails
+          });
+      }
+    });
+    return unsub;
+  }, [refreshOverview]);
+
+  const navigate = useCallback((dest: DestinationId) => {
+    setDestination(dest);
+    setMobileMenuOpen(false);
+  }, []);
+
+  const handleOpenInCodeStudio = useCallback(
+    (filePath: string, mode: 'editor' | 'preview' | 'hex' | 'compare' | 'registry' = 'editor') => {
+      setActiveFile(filePath);
+      setCodeStudioMode(mode);
+      navigate('code');
+    },
+    [navigate],
+  );
+
+  const handleOpenProject = useCallback(
+    (projectPath: string) => {
+      setActiveProject(projectPath);
+      if (projectPath.includes('pulse-web-app')) {
+        handleOpenInCodeStudio('projects/pulse-web-app/index.html', 'editor');
+      } else if (projectPath.includes('script-lab')) {
+        handleOpenInCodeStudio('projects/script-lab/benchmark.js', 'editor');
+      } else {
+        navigate('files');
+      }
+    },
+    [handleOpenInCodeStudio, navigate],
+  );
+
+  const handleOpenInApk = useCallback(
+    (apkPath: string, mode: 'workshop' | 'explorer' = 'workshop') => {
+      setActiveApkPath(apkPath);
+      navigate(mode === 'explorer' ? 'apk-explorer' : 'apk-workshop');
+    },
+    [navigate],
+  );
+
+  const handleAskAi = useCallback(
+    (prompt: string) => {
+      setAiInitialPrompt(prompt);
+      navigate('ai');
+    },
+    [navigate],
+  );
+
+  const handleAddBookmark = useCallback(
+    (label: string, path: string, kind: 'folder' | 'file' | 'apk') => {
+      const bm: UserBookmark = {
+        id: `bm_${Date.now()}`,
+        label,
+        path,
+        kind,
+        createdAt: new Date().toISOString(),
+      };
+      setBookmarks((prev) => {
+        const next = [bm, ...prev.filter((b) => b.path !== path)];
+        try {
+          localStorage.setItem(LOCAL_BOOKMARKS_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+      if (user) {
+        void saveCloudBookmark(user.uid, bm).catch(() => {});
+      }
+      notify(`Bookmarked ${label}`);
+    },
+    [notify, user],
+  );
+
+  const handleRemoveBookmark = useCallback(
+    (id: string) => {
+      setBookmarks((prev) => {
+        const next = prev.filter((b) => b.id !== id);
+        try {
+          localStorage.setItem(LOCAL_BOOKMARKS_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+      if (user) {
+        void deleteCloudBookmark(user.uid, id).catch(() => {});
+      }
+    },
+    [user],
+  );
+
+  const handleSignInGoogle = useCallback(async () => {
+    try {
+      const signedInUser = await signInWithGoogleAccount();
+      setUser(signedInUser);
+      notify(`Signed in as ${signedInUser.email || signedInUser.displayName}`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Google Sign-In cancelled or failed', 'error');
+    }
+  }, [notify]);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await signOutAccount();
+      setUser(null);
+      setDriveToken(null);
+      notify('Signed out of Google Account');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Sign-out failed', 'error');
+    }
+  }, [notify]);
+
+  const handleConnectDrive = useCallback(async () => {
+    try {
+      const { user: driveUser, accessToken } = await connectGoogleDrive();
+      setUser(driveUser);
+      setDriveToken(accessToken);
+      notify('Google Drive connected for this session');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Google Drive authorization failed', 'error');
+    }
+  }, [notify]);
+
+  const handleDisconnectDrive = useCallback(() => {
+    disconnectGoogleDrive();
+    setDriveToken(null);
+    notify('Disconnected Google Drive session');
+  }, [notify]);
+
+  const handleModelChanged = useCallback(
+    (nextModel: string) => {
+      setOverview((prev) => (prev ? { ...prev, activeModel: nextModel } : prev));
+      if (user) {
+        void syncUserProfile(user, nextModel, dualPaneDefault).catch(() => {});
+      }
+    },
+    [dualPaneDefault, user],
+  );
+
+  const handleAuditCompleted = useCallback(
+    (report: ProjectAuditReport) => {
+      void refreshOverview();
+      if (user) {
+        void saveCloudAuditSummary(user.uid, report).catch(() => {});
+      }
+    },
+    [refreshOverview, user],
+  );
+
+  const activeNavItem = NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === destination);
+
+  const renderSidebarContent = (isMobileDrawer: boolean) => (
+    <div className="flex flex-col h-full bg-[#0E172A] border-r border-slate-800/90 select-none">
+      {/* Brand Header */}
+      <div className="h-[52px] px-3.5 flex items-center justify-between border-b border-slate-800/90 shrink-0">
+        <button
+          type="button"
+          onClick={() => navigate('home')}
+          className="flex items-center gap-2.5 min-w-0 text-left"
+        >
+          <div className="w-7 h-7 rounded bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center shrink-0">
+            <Code2 className="w-4 h-4 text-cyan-400" />
+          </div>
+          {(!sidebarCollapsed || isMobileDrawer) && (
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-slate-100 tracking-tight truncate">AI Manager</div>
+              <div className="text-[10px] font-mono text-slate-500 uppercase tracking-wider truncate">Dev &amp; APK Studio</div>
+            </div>
+          )}
+        </button>
+
+        {isMobileDrawer ? (
+          <button
+            type="button"
+            aria-label="Close navigation menu"
+            onClick={() => setMobileMenuOpen(false)}
+            className="p-1.5 rounded text-slate-400 hover:text-slate-100 hover:bg-slate-800"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        ) : (
+          <button
+            type="button"
+            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            onClick={() => setSidebarCollapsed((v) => !v)}
+            className="p-1.5 rounded text-slate-400 hover:text-slate-100 hover:bg-slate-800"
+          >
+            {sidebarCollapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+          </button>
+        )}
+      </div>
+
+      {/* Navigation Groups */}
+      <nav aria-label="Workstation navigation" className="flex-1 overflow-y-auto py-3 px-2 space-y-4">
+        {NAV_GROUPS.map((group) => (
+          <div key={group.label}>
+            {(!sidebarCollapsed || isMobileDrawer) && (
+              <div className="px-2.5 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                {group.label}
+              </div>
+            )}
+            <div className="space-y-0.5">
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                const isActive = destination === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-current={isActive ? 'page' : undefined}
+                    title={sidebarCollapsed && !isMobileDrawer ? item.label : undefined}
+                    onClick={() => navigate(item.id)}
+                    className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-xs font-medium transition-colors ${
+                      isActive
+                        ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
+                        : 'text-slate-300 hover:bg-slate-800/70 hover:text-slate-100 border border-transparent'
+                    }`}
+                  >
+                    <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-cyan-400' : 'text-slate-400'}`} />
+                    {(!sidebarCollapsed || isMobileDrawer) && <span className="truncate">{item.label}</span>}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </nav>
+
+      {/* Bottom Workspace Footprint */}
+      {(!sidebarCollapsed || isMobileDrawer) && (
+        <div className="p-3 border-t border-slate-800/90 text-[11px] font-mono text-slate-500 flex items-center justify-between">
+          <span className="truncate">{overview?.activeModel || 'gemini-3.5-flash-lite'}</span>
+          <span className="text-slate-400 tabular-nums shrink-0">
+            {overview ? `${overview.stats.projectCount} proj` : '...'}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen h-screen w-full bg-[#070D19] text-slate-100 flex overflow-hidden">
+      {/* Desktop Persistent Sidebar */}
+      <aside className={`hidden lg:block shrink-0 transition-all duration-150 ${sidebarCollapsed ? 'w-[60px]' : 'w-[248px]'}`}>
+        {renderSidebarContent(false)}
+      </aside>
+
+      {/* Mobile Drawer Overlay */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div className="w-[264px] max-w-[82vw] h-full">{renderSidebarContent(true)}</div>
+          <button
+            type="button"
+            aria-label="Dismiss navigation drawer"
+            onClick={() => setMobileMenuOpen(false)}
+            className="flex-1 bg-slate-950/75"
+          />
+        </div>
+      )}
+
+      {/* Main Content Shell */}
+      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+        {/* Clean 3-Zone Top Header Bar */}
+        <header className="h-[52px] bg-[#0E172A] border-b border-slate-800/90 px-4 flex items-center justify-between gap-3 shrink-0">
+          {/* Zone 1: Mobile toggle + Active view title */}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              aria-label="Open navigation menu"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-1.5 rounded text-slate-300 hover:bg-slate-800 shrink-0"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <h1 className="text-sm font-semibold text-slate-100 truncate">
+              {activeNavItem?.label || 'AI Manager'}
+            </h1>
+          </div>
+
+          {/* Zone 2: Active Workspace Context */}
+          <div className="hidden md:flex items-center gap-2 text-xs font-mono text-slate-400 min-w-0 truncate">
+            <span className="truncate">{activeFile || activeProject}</span>
+          </div>
+
+          {/* Zone 3: Primary Action & Account */}
+          <div className="flex items-center gap-2 shrink-0">
+            {destination !== 'ai' && (
+              <button
+                type="button"
+                onClick={() => navigate('ai')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 whitespace-nowrap shrink-0"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                AI Agent
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => navigate('settings')}
+              className="px-2.5 py-1.5 rounded-md border border-slate-700 bg-slate-900 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              {user ? user.displayName?.split(' ')[0] || 'Account' : 'Sign In'}
+            </button>
+          </div>
+        </header>
+
+        {/* Active Module Viewport */}
+        <main className="flex-1 overflow-y-auto overflow-x-hidden">
+          {destination === 'home' && (
+            <HomeDashboard
+              loading={loadingOverview}
+              overview={overview}
+              onNavigate={navigate}
+              onOpenProject={handleOpenProject}
+              onInspectApk={(apkPath) => handleOpenInApk(apkPath, 'workshop')}
+            />
+          )}
+
+          {destination === 'files' && (
+            <FileManagerView
+              bookmarks={bookmarks}
+              onAddBookmark={handleAddBookmark}
+              onRemoveBookmark={handleRemoveBookmark}
+              onOpenInCodeStudio={(p) => handleOpenInCodeStudio(p, 'editor')}
+              onOpenInHex={(p) => handleOpenInCodeStudio(p, 'hex')}
+              onOpenInArchive={(p) => {
+                setActiveArchivePath(p);
+                navigate('archive');
+              }}
+              onOpenInApk={(p) => handleOpenInApk(p, 'workshop')}
+              onNotify={notify}
+            />
+          )}
+
+          {destination === 'code' && (
+            <CodeStudioView
+              initialFilePath={activeFile}
+              initialMode={codeStudioMode}
+              runtimes={overview?.runtimes || []}
+              onActiveFileChange={setActiveFile}
+              onAskAiAboutFile={(path) => handleAskAi(`Inspect ${path} and suggest concrete fixes or improvements.`)}
+              onNotify={notify}
+            />
+          )}
+
+          {(destination === 'apk-workshop' || destination === 'apk-explorer') && (
+            <ApkStudioView
+              mode={destination === 'apk-explorer' ? 'explorer' : 'workshop'}
+              initialApkPath={activeApkPath}
+              onModeSwitch={(m) => navigate(m === 'explorer' ? 'apk-explorer' : 'apk-workshop')}
+              onOpenInHex={(p) => handleOpenInCodeStudio(p, 'hex')}
+              onAskAiAboutTrace={handleAskAi}
+              onNotify={notify}
+            />
+          )}
+
+          {destination === 'ai' && (
+            <AiAgentView
+              initialPrompt={aiInitialPrompt}
+              activeFile={activeFile}
+              activeProject={activeProject}
+              onPatchApplied={() => void refreshOverview()}
+              onAuditCompleted={handleAuditCompleted}
+              onNotify={notify}
+            />
+          )}
+
+          {(destination === 'build' || destination === 'terminal' || destination === 'lab') && (
+            <BuildTerminalLabView
+              mode={destination}
+              activeProject={activeProject}
+              projects={overview?.stats.projects || []}
+              runtimes={overview?.runtimes || []}
+              onSelectProject={setActiveProject}
+              onOpenInCodeStudio={(p, m) => handleOpenInCodeStudio(p, m || 'editor')}
+              onAskAi={handleAskAi}
+              onWorkspaceMutated={() => void refreshOverview()}
+              onNotify={notify}
+            />
+          )}
+
+          {(destination === 'archive' || destination === 'drive' || destination === 'network') && (
+            <ArchiveCloudView
+              mode={destination}
+              initialArchivePath={activeArchivePath}
+              driveAccessToken={driveToken}
+              onConnectDrive={handleConnectDrive}
+              onDisconnectDrive={handleDisconnectDrive}
+              onOpenInApk={(p) => handleOpenInApk(p, 'workshop')}
+              onWorkspaceMutated={() => void refreshOverview()}
+              onNotify={notify}
+            />
+          )}
+
+          {(destination === 'plugins' || destination === 'settings') && (
+            <SystemSettingsView
+              mode={destination}
+              user={user}
+              firestoreOnline={firestoreOnline}
+              driveConnected={Boolean(driveToken)}
+              activeModel={overview?.activeModel || 'gemini-3.5-flash-lite'}
+              dualPaneDefault={dualPaneDefault}
+              onToggleDualPaneDefault={(next) => {
+                setDualPaneDefault(next);
+                if (user) {
+                  void syncUserProfile(user, overview?.activeModel || 'gemini-3.5-flash-lite', next).catch(() => {});
+                }
+              }}
+              onSignInGoogle={handleSignInGoogle}
+              onSignOut={handleSignOut}
+              onConnectDrive={handleConnectDrive}
+              onDisconnectDrive={handleDisconnectDrive}
+              onModelChanged={handleModelChanged}
+              onNotify={notify}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Transient Toast Notification */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-4 right-4 z-50 max-w-md px-4 py-2.5 rounded-md border text-xs font-medium shadow-lg flex items-center gap-3 ${
+            toast.tone === 'error'
+              ? 'bg-rose-950 border-rose-500/60 text-rose-100'
+              : 'bg-slate-900 border-cyan-500/50 text-slate-100'
+          }`}
+        >
+          <span>{toast.message}</span>
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={() => setToast(null)}
+            className="text-slate-400 hover:text-white shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

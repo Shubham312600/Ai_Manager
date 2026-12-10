@@ -1,0 +1,58 @@
+[
+  {
+    "id": "cp_1796915442683_1402c7",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T15:10:42.694Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
+    "id": "cp_1796915323144_912d20",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T15:08:43.157Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
+    "id": "cp_1796915166860_4ffd5a",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T15:06:06.878Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
+    "id": "cp_1796914503402_785bfe",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T14:55:03.414Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  }
+]

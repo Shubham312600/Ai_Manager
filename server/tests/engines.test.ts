@@ -1,0 +1,121 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  createCheckpoint,
+  createEntry,
+  deleteToRecycleBin,
+  ensureWorkspaceInitialized,
+  listDirectory,
+  readHexSlice,
+  readTextFile,
+  resolveSafePath,
+  restoreFromRecycleBin,
+  rollbackCheckpoint,
+  writeTextFile,
+} from '../services/workspaceFs';
+import { createZipArchive, extractArchive, inspectArchive } from '../services/archiveEngine';
+import {
+  analyzeApkFile,
+  ensureSampleApkExists,
+  repackageAndSignApk,
+  traceLayoutElementToCode,
+} from '../services/apkEngine';
+import {
+  detectHostRuntimes,
+  executeWorkspaceFile,
+  runConfinedTerminalCommand,
+} from '../services/executionEngine';
+
+test('workspaceFs blocks path traversal and supports CRUD + recycle bin + checkpoints', async () => {
+  await ensureWorkspaceInitialized();
+  assert.throws(() => resolveSafePath('../../etc/passwd'), /Path traversal blocked/);
+
+  const testFile = await createEntry('projects/script-lab', '_unit_test_tmp.txt', 'file', 'initial_v1');
+  const read1 = await readTextFile(testFile);
+  assert.equal(read1.content, 'initial_v1');
+
+  const cp = await createCheckpoint('projects/script-lab', 'Unit Test Snapshot', 'Before edit');
+  await writeTextFile(testFile, 'mutated_v2');
+  assert.equal((await readTextFile(testFile)).content, 'mutated_v2');
+
+  await rollbackCheckpoint(cp.id);
+  assert.equal((await readTextFile(testFile)).content, 'initial_v1');
+
+  const del = await deleteToRecycleBin(testFile, false);
+  assert.equal(del.deleted, true);
+  assert.ok(del.recycleEntry?.id);
+  await restoreFromRecycleBin(del.recycleEntry!.id);
+  assert.equal((await readTextFile(testFile)).content, 'initial_v1');
+
+  await deleteToRecycleBin(testFile, true);
+  const listing = await listDirectory('projects/script-lab');
+  assert.equal(listing.entries.some((e) => e.name === '_unit_test_tmp.txt'), false);
+});
+
+test('archiveEngine creates, inspects, and safely extracts a ZIP archive', async () => {
+  await ensureWorkspaceInitialized();
+  const created = await createZipArchive(['projects/pulse-web-app'], 'projects/_test_bundle.zip');
+  assert.ok(created.fileCount >= 3);
+  assert.ok(created.size > 100);
+
+  const inspection = await inspectArchive('projects/_test_bundle.zip');
+  assert.equal(inspection.integrityValid, true);
+  assert.equal(inspection.securityChecks.pathTraversalBlocked, 0);
+  assert.ok(inspection.entries.some((e) => e.path.endsWith('index.html')));
+
+  const extracted = await extractArchive('projects/_test_bundle.zip', 'projects/_test_extracted');
+  assert.ok(extracted.extractedFiles >= 3);
+
+  await deleteToRecycleBin('projects/_test_bundle.zip', true);
+  await deleteToRecycleBin('projects/_test_extracted', true);
+});
+
+test('apkEngine builds, parses binary AXML/ARSC/DEX, traces UI button to DEX method, and repackages', async () => {
+  const sampleApkRel = await ensureSampleApkExists();
+  const hex = await readHexSlice(sampleApkRel, 0, 4);
+  // Real ZIP/APK magic header PK\x03\x04
+  assert.deepEqual(hex.bytes, [0x50, 0x4b, 0x03, 0x04]);
+
+  const report = await analyzeApkFile(sampleApkRel);
+  assert.equal(report.manifest.packageName, 'com.aimanager.fieldops');
+  assert.equal(report.manifest.sourceKind, 'decoded-axml');
+  assert.ok(report.dexFiles.length >= 1);
+  assert.equal(report.dexFiles[0].version, '035');
+  assert.ok(report.dexFiles[0].classes.some((c) => c.className === 'com.aimanager.fieldops.MainActivity'));
+  assert.ok(report.resources.length >= 5);
+  assert.ok(report.layouts.length >= 2);
+
+  // Locate the Run Workspace Sync button node and trace it to MainActivity.onRunSyncClicked
+  const mainScreen = report.layouts.find((l) => l.screenName === 'activity_main');
+  assert.ok(mainScreen);
+  const syncButton = mainScreen!.rootNode.children.find((c) => c.onClick === 'onRunSyncClicked');
+  assert.ok(syncButton);
+
+  const trace = traceLayoutElementToCode(report.id, mainScreen!.layoutFile, syncButton!.id);
+  assert.ok(trace.candidates.length >= 1);
+  assert.equal(trace.candidates[0].methodName, 'onRunSyncClicked');
+  assert.equal(trace.candidates[0].confidence, 'High');
+
+  const rebuilt = await repackageAndSignApk(report.id, [
+    { entryPath: 'assets/config.json', content: JSON.stringify({ environment: 'verified-test' }) },
+  ]);
+  assert.ok(rebuilt.size > 500);
+  assert.equal(rebuilt.originalPreserved, report.originalPath);
+  await deleteToRecycleBin(rebuilt.outputPath, true);
+});
+
+test('executionEngine detects Node.js, executes real JS script, and blocks shell metacharacters', async () => {
+  await ensureWorkspaceInitialized();
+  const runtimes = await detectHostRuntimes();
+  const nodeRt = runtimes.find((r) => r.id === 'nodejs');
+  assert.equal(nodeRt?.available, true);
+
+  const res = await executeWorkspaceFile('projects/script-lab/benchmark.js');
+  assert.equal(res.exitCode, 0);
+  assert.match(res.stdout, /Primes up to 100: 25 values/);
+
+  await assert.rejects(
+    () => runConfinedTerminalCommand('ls; rm -rf /'),
+    /Shell metacharacters/,
+  );
+});

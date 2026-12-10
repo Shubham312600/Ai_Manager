@@ -1,0 +1,8 @@
+{
+  "name": "AI Manager",
+  "description": "Full-stack Android & multi-language developer workstation combining dual-pane file and archive management, Universal Code Studio with live web preview and hex/diff tools, binary APK analysis and interactive layout Tap-to-Code tracing, a tool-calling Gemini coding agent with isolated working copies, sandboxed execution, and Firebase + Google Drive sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
