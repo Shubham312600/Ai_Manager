@@ -260,41 +260,65 @@ jobs:
           - **Theme support:** Switch between **Dark**, **Light**, and **System** themes anytime from the top bar or Settings.
           EOF
 
-          # Ensure the Git tag ref exists on GitHub before invoking the Releases API
-          # (prevents GitHub API 500 errors when creating a release for an unpushed tag)
-          if [[ "$IS_TAG_PUSH" != "true" ]]; then
+          TAG_PUSHED="false"
+          if [[ "$IS_TAG_PUSH" == "true" ]]; then
+            TAG_PUSHED="true"
+          else
             git tag -f "$TAG" "$GITHUB_SHA"
-            git push origin "refs/tags/${TAG}" --force
+            if git push origin "refs/tags/${TAG}" --force; then
+              TAG_PUSHED="true"
+            else
+              echo "Warning: Direct git tag push failed; falling back to gh release tag creation."
+            fi
           fi
 
           publish_release() {
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              echo "Release ${TAG} already exists; updating notes and assets..."
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "Release ${TAG} already exists; updating notes..."
               gh release edit "$TAG" \
+                --repo "$GITHUB_REPOSITORY" \
                 --title "AI Manager ${TAG}" \
                 --notes-file release-artifacts/RELEASE_NOTES.md \
                 --latest
-              gh release upload "$TAG" \
-                "$APK_PATH" \
-                release-artifacts/SHA256SUMS.txt \
-                --clobber
             else
               echo "Creating GitHub Release ${TAG}..."
-              gh release create "$TAG" \
-                "$APK_PATH" \
-                release-artifacts/SHA256SUMS.txt \
-                --target "$GITHUB_SHA" \
-                --title "AI Manager ${TAG}" \
-                --notes-file release-artifacts/RELEASE_NOTES.md \
-                --latest
+              if [[ "$TAG_PUSHED" == "true" ]]; then
+                gh release create "$TAG" \
+                  --repo "$GITHUB_REPOSITORY" \
+                  --verify-tag \
+                  --title "AI Manager ${TAG}" \
+                  --notes-file release-artifacts/RELEASE_NOTES.md \
+                  --latest
+              else
+                gh release create "$TAG" \
+                  --repo "$GITHUB_REPOSITORY" \
+                  --target "$GITHUB_SHA" \
+                  --title "AI Manager ${TAG}" \
+                  --notes-file release-artifacts/RELEASE_NOTES.md \
+                  --latest
+              fi
             fi
+
+            echo "Uploading APK and SHA256SUMS.txt to release ${TAG}..."
+            gh release upload "$TAG" \
+              "$APK_PATH" \
+              release-artifacts/SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
           }
 
           MAX_ATTEMPTS=4
           DELAY=5
           for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
             if publish_release; then
-              echo "Successfully published GitHub Release ${TAG}."
+              RELEASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+              echo "Successfully published GitHub Release: ${RELEASE_URL}"
+              {
+                echo "### Android APK Published"
+                echo "- **Release:** [${TAG}](${RELEASE_URL})"
+                echo "- **APK:** \`${APK_NAME}\`"
+                echo "- **SHA-256:** \`${APK_SHA256}\`"
+              } >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             if [[ "$attempt" -lt "$MAX_ATTEMPTS" ]]; then
@@ -306,4 +330,5 @@ jobs:
 
           echo "Error: Failed to publish GitHub Release ${TAG} after ${MAX_ATTEMPTS} attempts."
           echo "Note: Verify Settings -> Actions -> General -> Workflow permissions allows Read and write permissions."
+          echo "The compiled APK is still downloadable from the 'Upload APK build artifact' section of this run."
           exit 1
