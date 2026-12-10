@@ -15,8 +15,44 @@ import type {
   TapToCodeTrace,
 } from '../types/workstation';
 
+const API_BASE_STORAGE_KEY = 'ai_manager_api_base_url_v1';
+
+export function getApiBaseUrl(): string {
+  try {
+    const stored = localStorage.getItem(API_BASE_STORAGE_KEY)?.trim();
+    if (stored) return stored.replace(/\/+$/, '');
+  } catch {
+    // Ignore storage errors
+  }
+  const envBase = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL;
+  return envBase ? envBase.trim().replace(/\/+$/, '') : '';
+}
+
+export function setApiBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  if (trimmed && !/^https?:\/\/[^/\s]+/i.test(trimmed)) {
+    throw new Error('Enter a valid http:// or https:// server URL, or leave blank for same-origin.');
+  }
+  try {
+    if (trimmed) {
+      localStorage.setItem(API_BASE_STORAGE_KEY, trimmed);
+    } else {
+      localStorage.removeItem(API_BASE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return trimmed;
+}
+
+export function resolveApiUrl(url: string): string {
+  if (!url.startsWith('/api/')) return url;
+  const base = getApiBaseUrl();
+  return base ? `${base}${url}` : url;
+}
+
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(resolveApiUrl(url), init);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);

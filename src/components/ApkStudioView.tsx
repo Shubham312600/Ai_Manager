@@ -167,7 +167,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
         <div
           key={node.id}
           className={`space-y-3 p-3 rounded-lg border transition-colors ${
-            isSelected ? 'border-cyan-400 bg-cyan-500/8' : 'border-slate-700/70 bg-[#0B1324]'
+            isSelected ? 'border-cyan-400 bg-cyan-500/8' : 'border-slate-700/70 bg-subtle'
           }`}
         >
           <button
@@ -191,7 +191,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
           className={`w-full px-3.5 py-2.5 rounded-lg text-left text-xs font-medium transition-all border ${
             isSelected
               ? 'bg-cyan-500/20 border-cyan-400 text-cyan-100 ring-2 ring-cyan-400/40'
-              : 'bg-[#152238] border-slate-700/80 text-slate-100 hover:border-cyan-500/60'
+              : 'bg-elevated border-slate-700/80 text-slate-100 hover:border-cyan-500/60'
           }`}
         >
           <span className="block font-semibold">{node.text || node.resourceId || 'Button'}</span>
@@ -211,7 +211,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
           className={`w-full px-3 py-2 rounded-lg text-left text-xs font-mono border transition-colors ${
             isSelected
               ? 'bg-cyan-500/15 border-cyan-400 text-cyan-100'
-              : 'bg-[#070D19] border-slate-700 text-slate-400 hover:border-cyan-500/50'
+              : 'bg-canvas border-slate-700 text-slate-400 hover:border-cyan-500/50'
           }`}
         >
           {node.hint || node.text || 'Text Input'}
@@ -256,7 +256,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
             aria-label="Select imported APK"
             value={report?.originalPath ?? ''}
             onChange={(e) => inspectApk(e.target.value)}
-            className="px-3 py-1.5 rounded-lg bg-[#0E172A] border border-slate-800 text-xs font-mono text-slate-200"
+            className="px-3 py-1.5 rounded-lg bg-panel border border-slate-800 text-xs font-mono text-slate-200"
           >
             {apkList.map((a) => (
               <option key={a.path} value={a.path}>
@@ -265,7 +265,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
             ))}
           </select>
 
-          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#152238] border border-slate-700 text-xs font-medium text-slate-100 hover:border-cyan-500/50 cursor-pointer whitespace-nowrap">
+          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-xs font-medium text-slate-100 hover:border-cyan-500/50 cursor-pointer whitespace-nowrap">
             <Upload className="w-3.5 h-3.5 text-cyan-400" />
             Import APK
             <input
@@ -280,12 +280,12 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
             />
           </label>
 
-          <div className="flex items-center p-0.5 bg-[#0E172A] border border-slate-800 rounded-lg">
+          <div className="flex items-center p-0.5 bg-panel border border-slate-800 rounded-lg">
             <button
               type="button"
               onClick={() => onModeSwitch('workshop')}
               className={`px-3 py-1 rounded-md text-xs font-medium ${
-                mode === 'workshop' ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+                mode === 'workshop' ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               APK Workshop
@@ -294,7 +294,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
               type="button"
               onClick={() => onModeSwitch('explorer')}
               className={`px-3 py-1 rounded-md text-xs font-medium ${
-                mode === 'explorer' ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+                mode === 'explorer' ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               3-Panel Tap-to-Code
@@ -309,31 +309,31 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
         <div className="space-y-5">
           {/* Metadata Summary Row */}
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-            <div className="bg-[#0E172A] border border-slate-800 rounded-xl p-4">
+            <div className="bg-panel border border-slate-800 rounded-xl p-4">
               <p className="text-[11px] text-slate-400">Package Name</p>
               <p className="text-sm font-mono font-semibold text-cyan-300 truncate mt-1">{report.manifest.packageName}</p>
             </div>
-            <div className="bg-[#0E172A] border border-slate-800 rounded-xl p-4">
+            <div className="bg-panel border border-slate-800 rounded-xl p-4">
               <p className="text-[11px] text-slate-400">Version / SDK</p>
               <p className="text-sm font-mono font-semibold text-slate-100 mt-1">
                 v{report.manifest.versionName} ({report.manifest.versionCode}) · SDK {report.manifest.minSdkVersion}–
                 {report.manifest.targetSdkVersion}
               </p>
             </div>
-            <div className="bg-[#0E172A] border border-slate-800 rounded-xl p-4">
+            <div className="bg-panel border border-slate-800 rounded-xl p-4">
               <p className="text-[11px] text-slate-400">DEX Classes &amp; Methods</p>
               <p className="text-sm font-mono font-semibold text-slate-100 mt-1">
                 {report.dexFiles.reduce((s, d) => s + d.classCount, 0)} classes ·{' '}
                 {report.dexFiles.reduce((s, d) => s + d.methodCount, 0)} methods
               </p>
             </div>
-            <div className="bg-[#0E172A] border border-slate-800 rounded-xl p-4">
+            <div className="bg-panel border border-slate-800 rounded-xl p-4">
               <p className="text-[11px] text-slate-400">ARSC Resources / Layouts</p>
               <p className="text-sm font-mono font-semibold text-slate-100 mt-1">
                 {report.resources.length} entries · {report.layouts.length} screens
               </p>
             </div>
-            <div className="bg-[#0E172A] border border-slate-800 rounded-xl p-4">
+            <div className="bg-panel border border-slate-800 rounded-xl p-4">
               <p className="text-[11px] text-slate-400">Signature</p>
               <p className={`text-sm font-semibold mt-1 ${report.certificate.present ? 'text-emerald-400' : 'text-amber-400'}`}>
                 {report.certificate.present ? 'Signed (META-INF)' : 'Unsigned / v2+'}
@@ -356,7 +356,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                   type="button"
                   onClick={() => setWorkshopTab(tab.id as typeof workshopTab)}
                   className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                    workshopTab === tab.id ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+                    workshopTab === tab.id ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   {tab.label}
@@ -375,7 +375,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
           {/* Tab: Overview */}
           {workshopTab === 'overview' && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              <div className="bg-[#0E172A] border border-slate-800 rounded-xl p-5 space-y-4">
+              <div className="bg-panel border border-slate-800 rounded-xl p-5 space-y-4">
                 <h2 className="text-sm font-semibold text-slate-100">Components &amp; Permissions</h2>
                 <div className="space-y-3 text-xs">
                   <div>
@@ -403,7 +403,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                 </div>
               </div>
 
-              <div className="bg-[#0E172A] border border-slate-800 rounded-xl p-5 space-y-4">
+              <div className="bg-panel border border-slate-800 rounded-xl p-5 space-y-4">
                 <div className="flex items-center gap-2">
                   <KeyRound className="w-4 h-4 text-cyan-400" />
                   <h2 className="text-sm font-semibold text-slate-100">Certificate &amp; Honest Analysis Disclosures</h2>
@@ -433,7 +433,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
 
           {/* Tab: Decoded AXML Manifest */}
           {workshopTab === 'manifest' && (
-            <div className="bg-[#0E172A] border border-slate-800 rounded-xl overflow-hidden">
+            <div className="bg-panel border border-slate-800 rounded-xl overflow-hidden">
               <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between text-xs">
                 <span className="font-mono text-slate-300">
                   AndroidManifest.xml · Source: {report.manifest.sourceKind === 'decoded-axml' ? 'Decoded Binary AXML' : 'Plain XML'}
@@ -449,7 +449,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
           {/* Tab: DEX & Smali Browser */}
           {workshopTab === 'dex' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              <div className="lg:col-span-4 bg-[#0E172A] border border-slate-800 rounded-xl overflow-hidden flex flex-col max-h-[540px]">
+              <div className="lg:col-span-4 bg-panel border border-slate-800 rounded-xl overflow-hidden flex flex-col max-h-[540px]">
                 <div className="p-3 border-b border-slate-800">
                   <input
                     type="text"
@@ -457,7 +457,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                     value={dexSearch}
                     onChange={(e) => setDexSearch(e.target.value)}
                     placeholder="Filter classes or methods..."
-                    className="w-full px-2.5 py-1.5 rounded bg-[#070D19] border border-slate-700 text-xs text-slate-200"
+                    className="w-full px-2.5 py-1.5 rounded bg-canvas border border-slate-700 text-xs text-slate-200"
                   />
                 </div>
                 <div className="flex-1 overflow-y-auto divide-y divide-slate-800/60">
@@ -475,7 +475,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                           type="button"
                           onClick={() => setSelectedDexClass(cls.className)}
                           className={`w-full px-3.5 py-2.5 text-left transition-colors ${
-                            selectedDexClass === cls.className ? 'bg-cyan-500/15' : 'hover:bg-[#152238]/60'
+                            selectedDexClass === cls.className ? 'bg-cyan-500/15' : 'hover:bg-elevated/60'
                           }`}
                         >
                           <p className="text-xs font-mono text-slate-100 truncate">{cls.className}</p>
@@ -488,7 +488,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                 </div>
               </div>
 
-              <div className="lg:col-span-8 bg-[#0E172A] border border-slate-800 rounded-xl overflow-hidden flex flex-col max-h-[540px]">
+              <div className="lg:col-span-8 bg-panel border border-slate-800 rounded-xl overflow-hidden flex flex-col max-h-[540px]">
                 {(() => {
                   const cls = report.dexFiles.flatMap((d) => d.classes).find((c) => c.className === selectedDexClass);
                   if (!cls) return <div className="p-6 text-xs text-slate-500">Select a DEX class to inspect.</div>;
@@ -501,7 +501,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                             type="button"
                             onClick={() => setDexCodeFormat('smali')}
                             className={`px-2.5 py-1 rounded text-xs ${
-                              dexCodeFormat === 'smali' ? 'bg-[#152238] text-cyan-300' : 'text-slate-400'
+                              dexCodeFormat === 'smali' ? 'bg-elevated text-cyan-300' : 'text-slate-400'
                             }`}
                           >
                             Reconstructed Smali
@@ -510,7 +510,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                             type="button"
                             onClick={() => setDexCodeFormat('pseudo-java')}
                             className={`px-2.5 py-1 rounded text-xs ${
-                              dexCodeFormat === 'pseudo-java' ? 'bg-[#152238] text-cyan-300' : 'text-slate-400'
+                              dexCodeFormat === 'pseudo-java' ? 'bg-elevated text-cyan-300' : 'text-slate-400'
                             }`}
                           >
                             Reconstructed Pseudo-Java
@@ -529,9 +529,9 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
 
           {/* Tab: ARSC Resources */}
           {workshopTab === 'resources' && (
-            <div className="bg-[#0E172A] border border-slate-800 rounded-xl overflow-x-auto">
+            <div className="bg-panel border border-slate-800 rounded-xl overflow-x-auto">
               <table className="w-full text-left text-xs">
-                <thead className="bg-[#0B1324] border-b border-slate-800 text-slate-400">
+                <thead className="bg-subtle border-b border-slate-800 text-slate-400">
                   <tr>
                     <th className="py-2.5 px-4 font-medium">Resource ID</th>
                     <th className="py-2.5 px-3 font-medium">Type</th>
@@ -541,7 +541,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-800/70 font-mono">
                   {report.resources.map((r) => (
-                    <tr key={`${r.idHex}_${r.name}`} className="hover:bg-[#152238]/40">
+                    <tr key={`${r.idHex}_${r.name}`} className="hover:bg-elevated/40">
                       <td className="py-2 px-4 text-cyan-300">{r.idHex}</td>
                       <td className="py-2 px-3 text-slate-400">{r.type}</td>
                       <td className="py-2 px-3 text-slate-100">{r.name}</td>
@@ -556,7 +556,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
           {/* Tab: Working-Copy Repackage & Dev Signing */}
           {workshopTab === 'repackage' && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              <form onSubmit={handleRepackage} className="bg-[#0E172A] border border-slate-800 rounded-xl p-5 space-y-4">
+              <form onSubmit={handleRepackage} className="bg-panel border border-slate-800 rounded-xl p-5 space-y-4">
                 <h2 className="text-sm font-semibold text-slate-100">Modify Asset &amp; Rebuild Working-Copy APK</h2>
                 <p className="text-xs text-amber-300/90">
                   Original APK (<span className="font-mono">{report.originalPath}</span>) is never overwritten. Modifying entries invalidates the original signature and signs the working copy with a generated 2048-bit RSA dev key.
@@ -570,7 +570,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                     type="text"
                     value={modEntryPath}
                     onChange={(e) => setModEntryPath(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-[#070D19] border border-slate-700 font-mono text-xs text-slate-100"
+                    className="w-full px-3 py-2 rounded-lg bg-canvas border border-slate-700 font-mono text-xs text-slate-100"
                   />
                 </div>
                 <div className="space-y-1">
@@ -582,7 +582,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                     rows={6}
                     value={modEntryContent}
                     onChange={(e) => setModEntryContent(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-[#070D19] border border-slate-700 font-mono text-xs text-slate-100"
+                    className="w-full px-3 py-2 rounded-lg bg-canvas border border-slate-700 font-mono text-xs text-slate-100"
                   />
                 </div>
                 <div className="space-y-1">
@@ -594,7 +594,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                     type="text"
                     value={signerAlias}
                     onChange={(e) => setSignerAlias(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-[#070D19] border border-slate-700 font-mono text-xs text-slate-100"
+                    className="w-full px-3 py-2 rounded-lg bg-canvas border border-slate-700 font-mono text-xs text-slate-100"
                   />
                 </div>
                 <button
@@ -605,7 +605,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                 </button>
               </form>
 
-              <div className="bg-[#0E172A] border border-slate-800 rounded-xl p-5 space-y-3">
+              <div className="bg-panel border border-slate-800 rounded-xl p-5 space-y-3">
                 <h2 className="text-sm font-semibold text-slate-100">Repackage Verification Output</h2>
                 {repackageResult ? (
                   <div className="space-y-2.5 text-xs">
@@ -637,7 +637,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
       {/* ==================================================================== */}
       {!loading && report && mode === 'explorer' && (
         <div className="space-y-4">
-          <div className="bg-[#0E172A] border border-slate-800 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="bg-panel border border-slate-800 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 text-slate-300">
               <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
               <span>
@@ -667,8 +667,8 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
           {/* 3-Panel Grid */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
             {/* Panel A: Interactive Decoded APK Screen */}
-            <section className="xl:col-span-4 bg-[#0E172A] border border-slate-800 rounded-xl flex flex-col overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between bg-[#0B1324]">
+            <section className="xl:col-span-4 bg-panel border border-slate-800 rounded-xl flex flex-col overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between bg-subtle">
                 <div className="flex items-center gap-2">
                   <Smartphone className="w-4 h-4 text-cyan-400" />
                   <h2 className="text-xs font-semibold text-slate-100">Panel A · Decoded Layout Viewport</h2>
@@ -678,7 +678,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
 
               <div className="p-4 flex-1 flex flex-col items-center justify-start gap-4">
                 {activeScreen ? (
-                  <div className="w-full max-w-[330px] bg-[#070D19] border-2 border-slate-700/80 rounded-2xl p-3 space-y-3">
+                  <div className="w-full max-w-[330px] bg-canvas border-2 border-slate-700/80 rounded-2xl p-3 space-y-3">
                     <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 px-1 border-b border-slate-800 pb-2">
                       <span>{report.manifest.appLabel}</span>
                       <span>{activeScreen.linkedActivity?.split('.').pop() || 'XML Layout'}</span>
@@ -690,7 +690,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                 )}
 
                 {selectedNode && (
-                  <div className="w-full bg-[#070D19] border border-slate-800 rounded-lg p-3 space-y-2 text-xs">
+                  <div className="w-full bg-canvas border border-slate-800 rounded-lg p-3 space-y-2 text-xs">
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-slate-100">Selected Element</span>
                       <button
@@ -714,8 +714,8 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
             </section>
 
             {/* Panel B: Code & Resource Explorer */}
-            <section className="xl:col-span-5 bg-[#0E172A] border border-slate-800 rounded-xl flex flex-col overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-[#0B1324]">
+            <section className="xl:col-span-5 bg-panel border border-slate-800 rounded-xl flex flex-col overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-subtle">
                 <div className="flex items-center gap-2">
                   <Code2 className="w-4 h-4 text-cyan-400" />
                   <h2 className="text-xs font-semibold text-slate-100">Panel B · Code &amp; Resource Trace</h2>
@@ -732,7 +732,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                       type="button"
                       onClick={() => setPanelBTab(t.id as typeof panelBTab)}
                       className={`px-2 py-1 rounded ${
-                        panelBTab === t.id ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+                        panelBTab === t.id ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
                       {t.label}
@@ -752,7 +752,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                       {trace.chain.map((step, i) => (
                         <div
                           key={step.stage}
-                          className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-[#070D19] border border-slate-800 text-xs"
+                          className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-canvas border border-slate-800 text-xs"
                         >
                           <div className="min-w-0">
                             <span className="text-slate-500 font-mono mr-2">{i + 1}. {step.stage}:</span>
@@ -775,13 +775,13 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                     </div>
                   </div>
                 ) : (
-                  <div className="p-4 rounded-lg bg-[#070D19] border border-slate-800 text-xs text-slate-400">
+                  <div className="p-4 rounded-lg bg-canvas border border-slate-800 text-xs text-slate-400">
                     Click any button or view in <strong>Panel A</strong> to trace it to its decoded layout XML, ARSC resource ID, and candidate DEX class/method.
                   </div>
                 )}
 
                 {/* Reconstructed Code / XML Viewer */}
-                <div className="bg-[#070D19] border border-slate-800 rounded-lg overflow-hidden">
+                <div className="bg-canvas border border-slate-800 rounded-lg overflow-hidden">
                   <div className="px-3 py-2 border-b border-slate-800 text-[11px] font-mono text-slate-400 flex items-center justify-between">
                     <span>
                       {panelBTab === 'layout'
@@ -814,8 +814,8 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
             </section>
 
             {/* Panel C: AI Debugger & Evidence Report */}
-            <section className="xl:col-span-3 bg-[#0E172A] border border-slate-800 rounded-xl flex flex-col overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-800 flex items-center gap-2 bg-[#0B1324]">
+            <section className="xl:col-span-3 bg-panel border border-slate-800 rounded-xl flex flex-col overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-800 flex items-center gap-2 bg-subtle">
                 <Sparkles className="w-4 h-4 text-cyan-400" />
                 <h2 className="text-xs font-semibold text-slate-100">Panel C · AI Debugger &amp; Evidence</h2>
               </div>
@@ -828,7 +828,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                         <p className="text-amber-300">No static DEX method matched with high evidence.</p>
                       ) : (
                         trace.candidates.map((cand) => (
-                          <div key={`${cand.className}.${cand.methodName}`} className="p-3 rounded-lg bg-[#070D19] border border-slate-800 space-y-1.5">
+                          <div key={`${cand.className}.${cand.methodName}`} className="p-3 rounded-lg bg-canvas border border-slate-800 space-y-1.5">
                             <div className="flex items-center justify-between gap-2">
                               <span className="font-mono text-cyan-300 truncate">{cand.methodName}()</span>
                               <span className="font-mono text-[11px] text-emerald-400">{cand.confidence}</span>
@@ -875,7 +875,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                 ) : (
                   <div className="space-y-3 text-slate-400">
                     <p>Select any element in Panel A to inspect its evidence chain, candidate DEX methods, and launch a Gemini diagnosis.</p>
-                    <div className="p-3 rounded-lg bg-[#070D19] border border-slate-800 space-y-1.5">
+                    <div className="p-3 rounded-lg bg-canvas border border-slate-800 space-y-1.5">
                       <p className="text-slate-200 font-medium flex items-center gap-1.5">
                         <Layers className="w-3.5 h-3.5 text-cyan-400" />
                         Logcat &amp; Live Runtime Monitor

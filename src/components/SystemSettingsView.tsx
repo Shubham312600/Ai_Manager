@@ -6,15 +6,21 @@ import {
   Cpu,
   Lock,
   LogOut,
+  Monitor,
+  Moon,
   Plus,
   Puzzle,
   RefreshCw,
+  Server,
   ShieldCheck,
   SlidersHorizontal,
+  Smartphone,
+  Sun,
   UserCircle2,
 } from 'lucide-react';
 import type { GeminiModelStatus, PluginManifest } from '../types/workstation';
-import { api } from '../services/api';
+import { api, getApiBaseUrl, setApiBaseUrl } from '../services/api';
+import type { ThemePreference } from '../utils/theme';
 
 interface SystemSettingsViewProps {
   mode: 'plugins' | 'settings';
@@ -23,12 +29,15 @@ interface SystemSettingsViewProps {
   driveConnected: boolean;
   activeModel: string;
   dualPaneDefault: boolean;
+  themePreference: ThemePreference;
+  onChangeTheme: (next: ThemePreference) => void;
   onToggleDualPaneDefault: (next: boolean) => void;
   onSignInGoogle: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onConnectDrive: () => Promise<void>;
   onDisconnectDrive: () => void;
   onModelChanged: (model: string) => void;
+  onBackendUrlChanged: () => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
 
@@ -88,12 +97,15 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   driveConnected,
   activeModel,
   dualPaneDefault,
+  themePreference,
+  onChangeTheme,
   onToggleDualPaneDefault,
   onSignInGoogle,
   onSignOut,
   onConnectDrive,
   onDisconnectDrive,
   onModelChanged,
+  onBackendUrlChanged,
   onNotify,
 }) => {
   // Plugins state
@@ -108,10 +120,11 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   const [manifestJson, setManifestJson] = useState('');
   const [showRegister, setShowRegister] = useState(false);
 
-  // Settings / Gemini state
+  // Settings / Gemini / Backend URL state
   const [modelStatus, setModelStatus] = useState<GeminiModelStatus | null>(null);
   const [checkingModel, setCheckingModel] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
+  const [backendUrlInput, setBackendUrlInput] = useState(() => getApiBaseUrl());
 
   const checkModelStatus = useCallback(
     async (modelOverride?: string) => {
@@ -305,9 +318,79 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       <div className="border-b border-slate-800 pb-4">
         <h2 className="text-xl font-semibold text-slate-100 tracking-tight">Workstation Settings &amp; Integrations</h2>
         <p className="text-sm text-slate-400 mt-1">
-          Manage Google Account sync, Google Drive authorization, Gemini model verification, and workspace security defaults.
+          Configure appearance themes, Android APK backend connectivity, Google Account sync, Google Drive, and Gemini model verification.
         </p>
       </div>
+
+      {/* Appearance & Theme (Dark / Light / System) */}
+      <section className="bg-slate-900/90 border border-slate-800 rounded-lg p-5 space-y-4">
+        <div className="flex items-center gap-2.5">
+          {themePreference === 'light' ? (
+            <Sun className="w-5 h-5 text-amber-400" />
+          ) : themePreference === 'system' ? (
+            <Monitor className="w-5 h-5 text-cyan-400" />
+          ) : (
+            <Moon className="w-5 h-5 text-cyan-400" />
+          )}
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">Appearance &amp; Theme</h3>
+            <p className="text-xs text-slate-400">
+              Choose Dark, Light, or follow your device&apos;s System appearance automatically.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3" role="radiogroup" aria-label="Application theme">
+          {(
+            [
+              {
+                id: 'dark' as ThemePreference,
+                label: 'Dark',
+                note: 'Deep obsidian studio surface for low-light work',
+                icon: Moon,
+              },
+              {
+                id: 'light' as ThemePreference,
+                label: 'Light',
+                note: 'Crisp high-contrast daylight workstation',
+                icon: Sun,
+              },
+              {
+                id: 'system' as ThemePreference,
+                label: 'System',
+                note: 'Automatically matches your OS or Android theme',
+                icon: Monitor,
+              },
+            ]
+          ).map((opt) => {
+            const Icon = opt.icon;
+            const selected = themePreference === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                onClick={() => onChangeTheme(opt.id)}
+                className={`text-left p-3.5 rounded-md border transition-colors ${
+                  selected
+                    ? 'border-cyan-500 bg-cyan-500/10'
+                    : 'border-slate-800 bg-slate-950 hover:border-slate-700'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-2 text-xs font-semibold text-slate-100">
+                    <Icon className="w-4 h-4 text-cyan-400" />
+                    {opt.label}
+                  </span>
+                  {selected && <CheckCircle2 className="w-4 h-4 text-cyan-400" />}
+                </div>
+                <div className="text-[11px] text-slate-400 mt-1.5">{opt.note}</div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
 
       {/* Account & Firestore Cloud Sync */}
       <section className="bg-slate-900/90 border border-slate-800 rounded-lg p-5 space-y-4">
@@ -530,6 +613,73 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
             </div>
           </div>
         </div>
+      </section>
+
+      {/* Android APK Packaging & Remote Backend URL */}
+      <section className="bg-slate-900/90 border border-slate-800 rounded-lg p-5 space-y-4">
+        <div className="flex items-start gap-2.5">
+          <Smartphone className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">Android APK &amp; Backend Server URL</h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Package ID: <span className="font-mono text-slate-300">com.aimanager.workstation</span> · Push to GitHub to automatically build and publish the Android APK under your repository&apos;s Releases tab.
+            </p>
+          </div>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            try {
+              const saved = setApiBaseUrl(backendUrlInput);
+              setBackendUrlInput(saved);
+              onNotify(
+                saved
+                  ? `Connected API client to ${saved}`
+                  : 'Reset API client to same-origin web server',
+              );
+              onBackendUrlChanged();
+            } catch (err) {
+              onNotify(err instanceof Error ? err.message : 'Invalid server URL', 'error');
+            }
+          }}
+          className="space-y-2.5"
+        >
+          <label htmlFor="apk-backend-url" className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
+            <Server className="w-3.5 h-3.5 text-cyan-400" />
+            Backend Server URL (for installed Android APK)
+          </label>
+          <div className="flex flex-wrap gap-2">
+            <input
+              id="apk-backend-url"
+              type="url"
+              value={backendUrlInput}
+              onChange={(e) => setBackendUrlInput(e.target.value)}
+              placeholder="Leave blank for web same-origin, or enter https://your-server-url"
+              className="flex-1 min-w-[220px] bg-slate-950 border border-slate-700 rounded-md px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+            />
+            <button
+              type="submit"
+              className="px-3.5 py-2 rounded-md bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 whitespace-nowrap"
+            >
+              Save &amp; Connect
+            </button>
+            {backendUrlInput && (
+              <button
+                type="button"
+                onClick={() => {
+                  setApiBaseUrl('');
+                  setBackendUrlInput('');
+                  onNotify('Reset API client to same-origin web server');
+                  onBackendUrlChanged();
+                }}
+                className="px-3 py-2 rounded-md border border-slate-700 bg-slate-950 text-xs text-slate-300 hover:bg-slate-800 whitespace-nowrap"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+        </form>
       </section>
     </div>
   );

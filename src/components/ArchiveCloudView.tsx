@@ -17,7 +17,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { ArchiveInspection, FileEntry } from '../types/workstation';
-import { api, formatBytes } from '../services/api';
+import { api, formatBytes, resolveApiUrl } from '../services/api';
 
 interface DriveFileItem {
   id: string;
@@ -277,7 +277,7 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
         onNotify(`Created Drive folder "${pendingDriveAction.name}"`);
       } else if (pendingDriveAction.type === 'upload') {
         const downloadRes = await fetch(
-          `/api/files/download?path=${encodeURIComponent(pendingDriveAction.workspacePath)}`,
+          resolveApiUrl(`/api/files/download?path=${encodeURIComponent(pendingDriveAction.workspacePath)}`),
         );
         if (!downloadRes.ok) {
           const errBody = (await downloadRes.json().catch(() => ({}))) as { error?: string };

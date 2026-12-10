@@ -206,12 +206,12 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 max-w-full">
-          <div className="flex items-center p-0.5 bg-[#0E172A] border border-slate-800 rounded-lg overflow-x-auto max-w-full">
+          <div className="flex items-center p-0.5 bg-panel border border-slate-800 rounded-lg overflow-x-auto max-w-full">
             <button
               type="button"
               onClick={() => setSubTab('agent')}
               className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
-                subTab === 'agent' ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+                subTab === 'agent' ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               Coding Agent
@@ -220,7 +220,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
               type="button"
               onClick={() => setSubTab('changes')}
               className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
-                subTab === 'changes' ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+                subTab === 'changes' ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               Live Change View ({pendingCount})
@@ -229,7 +229,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
               type="button"
               onClick={() => setSubTab('audit')}
               className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
-                subTab === 'audit' ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+                subTab === 'audit' ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               Project Auditor
@@ -242,7 +242,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
       <div
         className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
           modelStatus?.available
-            ? 'bg-[#0E172A] border-slate-800'
+            ? 'bg-panel border-slate-800'
             : 'bg-amber-950/20 border-amber-500/40'
         }`}
       >
@@ -268,7 +268,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             aria-label="Explicitly select verified Gemini model"
             value={modelStatus?.activeModel ?? 'gemini-3.5-flash-lite'}
             onChange={(e) => handleModelSwitch(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 font-mono text-xs text-slate-200 min-w-0 flex-1 sm:flex-none max-w-full"
+            className="px-2.5 py-1.5 rounded-lg bg-canvas border border-slate-700 font-mono text-xs text-slate-200 min-w-0 flex-1 sm:flex-none max-w-full"
           >
             {(modelStatus?.supportedAlternatives ?? [
               { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', note: '' },
@@ -283,7 +283,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             type="button"
             disabled={checkingModel}
             onClick={() => checkModel()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#152238] border border-slate-700 text-slate-200 hover:border-cyan-500/50 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-slate-200 hover:border-cyan-500/50 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${checkingModel ? 'animate-spin' : ''}`} />
             Verify
@@ -294,7 +294,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
       {/* Sub-Tab 1: Autonomous Coding Agent Chat */}
       {subTab === 'agent' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div className="lg:col-span-8 bg-[#0E172A] border border-slate-800 rounded-xl flex flex-col min-h-[540px]">
+          <div className="lg:col-span-8 bg-panel border border-slate-800 rounded-xl flex flex-col min-h-[540px]">
             <div className="flex-1 p-5 space-y-4 overflow-y-auto max-h-[520px]">
               {messages.length === 0 ? (
                 <div className="space-y-4 py-6">
@@ -312,7 +312,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                         key={starter}
                         type="button"
                         onClick={() => setInput(starter)}
-                        className="text-left p-3 rounded-lg bg-[#070D19] border border-slate-800 text-xs text-slate-300 hover:border-cyan-500/50 transition-colors"
+                        className="text-left p-3 rounded-lg bg-canvas border border-slate-800 text-xs text-slate-300 hover:border-cyan-500/50 transition-colors"
                       >
                         {starter}
                       </button>
@@ -325,8 +325,8 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                     key={m.id}
                     className={`rounded-xl p-4 space-y-2.5 break-words ${
                       m.role === 'user'
-                        ? 'bg-[#152238] border border-slate-700/80 ml-2 sm:ml-8'
-                        : 'bg-[#070D19] border border-slate-800 mr-1 sm:mr-4'
+                        ? 'bg-elevated border border-slate-700/80 ml-2 sm:ml-8'
+                        : 'bg-canvas border border-slate-800 mr-1 sm:mr-4'
                     }`}
                   >
                     <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
@@ -381,7 +381,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 placeholder="Ask Gemini to inspect files, audit code, run scripts, or stage a diff..."
-                className="flex-1 px-3.5 py-2.5 rounded-lg bg-[#070D19] border border-slate-700 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+                className="flex-1 px-3.5 py-2.5 rounded-lg bg-canvas border border-slate-700 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
               />
               <button
                 type="submit"
@@ -396,7 +396,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
 
           {/* Right Panel: Active Context & Tool Registry */}
           <aside className="lg:col-span-4 space-y-4">
-            <div className="bg-[#0E172A] border border-slate-800 rounded-xl p-5 space-y-3 text-xs">
+            <div className="bg-panel border border-slate-800 rounded-xl p-5 space-y-3 text-xs">
               <div className="flex items-center gap-2">
                 <Wrench className="w-4 h-4 text-cyan-400" />
                 <h2 className="text-sm font-semibold text-slate-100">Active Agent Tool Registry</h2>
@@ -424,8 +424,8 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
       {/* Sub-Tab 2: Live Change View (Isolated Working Copy Diff Approval) */}
       {subTab === 'changes' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div className="lg:col-span-4 bg-[#0E172A] border border-slate-800 rounded-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-800 bg-[#0B1324]">
+          <div className="lg:col-span-4 bg-panel border border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-800 bg-subtle">
               <h2 className="text-xs font-semibold text-slate-100">Staged Working-Copy Patches ({patches.length})</h2>
             </div>
             {patches.length === 0 ? (
@@ -440,7 +440,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                     type="button"
                     onClick={() => setSelectedPatchId(p.id)}
                     className={`w-full px-4 py-3 text-left transition-colors ${
-                      selectedPatch?.id === p.id ? 'bg-cyan-500/12' : 'hover:bg-[#152238]/60'
+                      selectedPatch?.id === p.id ? 'bg-cyan-500/12' : 'hover:bg-elevated/60'
                     }`}
                   >
                     <p className="text-xs font-semibold text-slate-100 truncate">{p.title}</p>
@@ -466,10 +466,10 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             )}
           </div>
 
-          <div className="lg:col-span-8 bg-[#0E172A] border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="lg:col-span-8 bg-panel border border-slate-800 rounded-xl overflow-hidden flex flex-col">
             {selectedPatch ? (
               <>
-                <div className="px-5 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-[#0B1324]">
+                <div className="px-5 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-subtle">
                   <div>
                     <h3 className="text-sm font-semibold text-slate-100">{selectedPatch.title}</h3>
                     <p className="text-xs text-slate-400 mt-0.5">{selectedPatch.explanation}</p>
@@ -488,7 +488,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                         <button
                           type="button"
                           onClick={() => handleResolvePatch(selectedPatch.id, 'reject')}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#152238] border border-slate-700 text-slate-200 text-xs hover:border-rose-500/50"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-slate-200 text-xs hover:border-rose-500/50"
                         >
                           <X className="w-3.5 h-3.5" />
                           Reject
@@ -536,7 +536,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
       {/* Sub-Tab 3: Structured Project Auditor */}
       {subTab === 'audit' && (
         <div className="space-y-5">
-          <form onSubmit={handleRunAudit} className="bg-[#0E172A] border border-slate-800 rounded-xl p-4 flex flex-wrap items-end gap-3">
+          <form onSubmit={handleRunAudit} className="bg-panel border border-slate-800 rounded-xl p-4 flex flex-wrap items-end gap-3">
             <div className="flex-1 min-w-[240px] space-y-1">
               <label htmlFor="audit-target" className="text-xs text-slate-400 block">
                 Workspace Folder or File to Audit
@@ -546,7 +546,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                 type="text"
                 value={auditTarget}
                 onChange={(e) => setAuditTarget(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-[#070D19] border border-slate-700 font-mono text-xs text-slate-100"
+                className="w-full px-3 py-2 rounded-lg bg-canvas border border-slate-700 font-mono text-xs text-slate-100"
               />
             </div>
             <button
@@ -560,13 +560,13 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
           </form>
 
           {audits.length === 0 ? (
-            <div className="bg-[#0E172A] border border-slate-800 rounded-xl p-8 text-xs text-slate-400">
+            <div className="bg-panel border border-slate-800 rounded-xl p-8 text-xs text-slate-400">
               No audit reports yet. Select a workspace folder such as <span className="font-mono text-cyan-300">projects/pulse-web-app</span> or{' '}
               <span className="font-mono text-cyan-300">projects/script-lab</span> and click <strong>Run Project Audit</strong>.
             </div>
           ) : (
             audits.map((rep) => (
-              <div key={rep.id} className="bg-[#0E172A] border border-slate-800 rounded-xl p-5 space-y-4">
+              <div key={rep.id} className="bg-panel border border-slate-800 rounded-xl p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
                   <div>
                     <h3 className="text-sm font-semibold text-slate-100 font-mono">{rep.targetPath}</h3>

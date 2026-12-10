@@ -58,7 +58,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         <div className="h-8 w-64 bg-slate-800/70 rounded" />
         <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
           {[1, 2, 3, 4].map((n) => (
-            <div key={n} className="h-24 bg-[#0E172A] border border-slate-800/80 rounded-xl" />
+            <div key={n} className="h-24 bg-panel border border-slate-800/80 rounded-xl" />
           ))}
         </div>
       </div>
@@ -95,7 +95,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           <button
             type="button"
             onClick={() => onNavigate('code')}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#152238] border border-slate-700/70 text-slate-100 font-medium text-sm hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-elevated border border-slate-700/70 text-slate-100 font-medium text-sm hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
           >
             <FileCode2 className="w-4 h-4" />
             Code Studio
@@ -105,19 +105,19 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 
       {/* Primary KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-[#0E172A] border border-slate-800/90 rounded-xl p-5 space-y-1.5">
+        <div className="bg-panel border border-slate-800/90 rounded-xl p-5 space-y-1.5">
           <p className="text-xs text-slate-400">Workspace Projects</p>
           <p className="text-2xl font-bold font-mono tabular-nums text-slate-50">{stats?.projectCount ?? 0}</p>
           <p className="text-xs text-slate-500 font-mono tabular-nums">
             {storage?.fileCount ?? 0} files · {formatBytes(storage?.totalBytes ?? 0)}
           </p>
         </div>
-        <div className="bg-[#0E172A] border border-slate-800/90 rounded-xl p-5 space-y-1.5">
+        <div className="bg-panel border border-slate-800/90 rounded-xl p-5 space-y-1.5">
           <p className="text-xs text-slate-400">Imported APKs</p>
           <p className="text-2xl font-bold font-mono tabular-nums text-slate-50">{stats?.apkCount ?? 0}</p>
           <p className="text-xs text-slate-500">Binary AXML, ARSC &amp; DEX ready</p>
         </div>
-        <div className="bg-[#0E172A] border border-slate-800/90 rounded-xl p-5 space-y-1.5">
+        <div className="bg-panel border border-slate-800/90 rounded-xl p-5 space-y-1.5">
           <p className="text-xs text-slate-400">Active Host Runtimes</p>
           <p className="text-2xl font-bold font-mono tabular-nums text-emerald-400">
             {availableRuntimes.length} / {runtimes.length}
@@ -126,7 +126,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             {availableRuntimes.map((r) => r.name).join(' · ') || 'Probing...'}
           </p>
         </div>
-        <div className="bg-[#0E172A] border border-slate-800/90 rounded-xl p-5 space-y-1.5">
+        <div className="bg-panel border border-slate-800/90 rounded-xl p-5 space-y-1.5">
           <p className="text-xs text-slate-400">Pending AI Patches</p>
           <p className="text-2xl font-bold font-mono tabular-nums text-cyan-400">{stats?.pendingPatches ?? 0}</p>
           <p className="text-xs text-slate-500 font-mono tabular-nums">
@@ -140,7 +140,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         {/* Left 2 Columns: Projects & APKs */}
         <div className="lg:col-span-2 space-y-6">
           {/* Active Projects Table */}
-          <section className="bg-[#0E172A] border border-slate-800/90 rounded-xl overflow-hidden">
+          <section className="bg-panel border border-slate-800/90 rounded-xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800/80">
               <div className="flex items-center gap-2.5">
                 <FolderOpen className="w-4 h-4 text-cyan-400" />
@@ -164,7 +164,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 stats!.projects.map((proj) => (
                   <div
                     key={proj.path}
-                    className="flex items-center justify-between px-5 py-3.5 hover:bg-[#152238]/60 transition-colors"
+                    className="flex items-center justify-between px-5 py-3.5 hover:bg-elevated/60 transition-colors"
                   >
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-slate-100 truncate">{proj.name}</p>
@@ -175,7 +175,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                     <button
                       type="button"
                       onClick={() => onOpenProject(proj.path)}
-                      className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#152238] border border-slate-700/70 text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300 transition-colors whitespace-nowrap shrink-0"
+                      className="px-3 py-1.5 rounded-lg text-xs font-medium bg-elevated border border-slate-700/70 text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300 transition-colors whitespace-nowrap shrink-0"
                     >
                       Open in Studio
                     </button>
@@ -186,7 +186,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </section>
 
           {/* Imported APKs Table */}
-          <section className="bg-[#0E172A] border border-slate-800/90 rounded-xl overflow-hidden">
+          <section className="bg-panel border border-slate-800/90 rounded-xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800/80">
               <div className="flex items-center gap-2.5">
                 <Package className="w-4 h-4 text-cyan-400" />
@@ -205,7 +205,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               {(stats?.apks ?? []).map((apk) => (
                 <div
                   key={apk.path}
-                  className="flex items-center justify-between px-5 py-3.5 hover:bg-[#152238]/60 transition-colors"
+                  className="flex items-center justify-between px-5 py-3.5 hover:bg-elevated/60 transition-colors"
                 >
                   <div className="min-w-0">
                     <p className="text-sm font-medium text-slate-100 truncate">{apk.name}</p>
@@ -226,7 +226,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </section>
 
           {/* Recent Sandboxed Executions */}
-          <section className="bg-[#0E172A] border border-slate-800/90 rounded-xl overflow-hidden">
+          <section className="bg-panel border border-slate-800/90 rounded-xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800/80">
               <div className="flex items-center gap-2.5">
                 <Play className="w-4 h-4 text-cyan-400" />
@@ -272,7 +272,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 
         {/* Right Column: Gemini Model Status, Storage & Quick Actions */}
         <div className="space-y-6">
-          <section className="bg-[#0E172A] border border-slate-800/90 rounded-xl p-5 space-y-4">
+          <section className="bg-panel border border-slate-800/90 rounded-xl p-5 space-y-4">
             <div className="flex items-center gap-2.5">
               <Sparkles className="w-4 h-4 text-cyan-400" />
               <h2 className="text-sm font-semibold text-slate-100">Gemini Coding Agent</h2>
@@ -297,14 +297,14 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigate('ai')}
-                className="w-full py-2 px-3 rounded-lg bg-[#152238] border border-slate-700/80 text-xs font-medium text-slate-100 hover:border-cyan-500/50 transition-colors"
+                className="w-full py-2 px-3 rounded-lg bg-elevated border border-slate-700/80 text-xs font-medium text-slate-100 hover:border-cyan-500/50 transition-colors"
               >
                 Open AI Agent &amp; Project Auditor
               </button>
               <button
                 type="button"
                 onClick={() => onNavigate('lab')}
-                className="w-full py-2 px-3 rounded-lg bg-transparent border border-slate-800 text-xs font-medium text-slate-300 hover:bg-[#152238] transition-colors inline-flex items-center justify-center gap-1.5"
+                className="w-full py-2 px-3 rounded-lg bg-transparent border border-slate-800 text-xs font-medium text-slate-300 hover:bg-elevated transition-colors inline-flex items-center justify-center gap-1.5"
               >
                 <History className="w-3.5 h-3.5" />
                 Live Project Lab &amp; Checkpoints
@@ -312,7 +312,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             </div>
           </section>
 
-          <section className="bg-[#0E172A] border border-slate-800/90 rounded-xl p-5 space-y-4">
+          <section className="bg-panel border border-slate-800/90 rounded-xl p-5 space-y-4">
             <div className="flex items-center gap-2.5">
               <HardDrive className="w-4 h-4 text-cyan-400" />
               <h2 className="text-sm font-semibold text-slate-100">Workspace Storage</h2>
@@ -337,7 +337,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             </div>
           </section>
 
-          <section className="bg-[#0E172A] border border-slate-800/90 rounded-xl p-5 space-y-3">
+          <section className="bg-panel border border-slate-800/90 rounded-xl p-5 space-y-3">
             <div className="flex items-center gap-2.5">
               <Cpu className="w-4 h-4 text-cyan-400" />
               <h2 className="text-sm font-semibold text-slate-100">Detected Host Toolchains</h2>

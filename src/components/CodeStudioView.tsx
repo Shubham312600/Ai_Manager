@@ -35,7 +35,7 @@ import {
 } from 'lucide-react';
 import type { DetectedRuntime, ExecutionResult, FileEntry } from '../types/workstation';
 import { detectLanguageByFilename, mergeRuntimesWithRegistry } from '../data/languageRegistry';
-import { api, formatBytes } from '../services/api';
+import { api, formatBytes, resolveApiUrl } from '../services/api';
 
 interface OpenTab {
   path: string;
@@ -316,11 +316,11 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   const previewUrl = useMemo(() => {
     if (!activeTab) return null;
     if (activeTab.name.endsWith('.html') || activeTab.name.endsWith('.htm')) {
-      return `/api/preview/${activeTab.path}?v=${previewRefreshKey}`;
+      return resolveApiUrl(`/api/preview/${activeTab.path}?v=${previewRefreshKey}`);
     }
     const projectMatch = activeTab.path.match(/^(projects\/[^/]+)\/.+\.(css|js|mjs|svg)$/i);
     if (projectMatch) {
-      return `/api/preview/${projectMatch[1]}/index.html?v=${previewRefreshKey}`;
+      return resolveApiUrl(`/api/preview/${projectMatch[1]}/index.html?v=${previewRefreshKey}`);
     }
     return null;
   }, [activeTab, previewRefreshKey]);
@@ -330,8 +330,8 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   return (
     <div className="h-full flex flex-col min-w-0 max-w-full overflow-x-hidden">
       {/* Studio Sub-Navigation Strip */}
-      <div className="px-4 sm:px-5 py-2.5 border-b border-slate-800/80 bg-[#0B1324] flex flex-wrap items-center justify-between gap-3 max-w-full">
-        <div className="flex items-center gap-1 p-0.5 bg-[#070D19] border border-slate-800 rounded-lg overflow-x-auto max-w-full">
+      <div className="px-4 sm:px-5 py-2.5 border-b border-slate-800/80 bg-subtle flex flex-wrap items-center justify-between gap-3 max-w-full">
+        <div className="flex items-center gap-1 p-0.5 bg-canvas border border-slate-800 rounded-lg overflow-x-auto max-w-full">
           {[
             { id: 'editor', label: 'Code Editor', icon: Code2 },
             { id: 'preview', label: 'Live Preview', icon: Eye },
@@ -346,7 +346,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 type="button"
                 onClick={() => setSubMode(item.id as typeof subMode)}
                 className={`px-3 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                  subMode === item.id ? 'bg-[#152238] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+                  subMode === item.id ? 'bg-elevated text-cyan-300' : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5" />
@@ -361,7 +361,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
             <button
               type="button"
               onClick={() => setShowFind(!showFind)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#152238] border border-slate-700/70 text-slate-200 hover:border-cyan-500/50"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-elevated border border-slate-700/70 text-slate-200 hover:border-cyan-500/50"
             >
               <Search className="w-3.5 h-3.5" />
               Find
@@ -369,7 +369,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
             <button
               type="button"
               onClick={handleFormat}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#152238] border border-slate-700/70 text-slate-200 hover:border-cyan-500/50"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-elevated border border-slate-700/70 text-slate-200 hover:border-cyan-500/50"
             >
               <Wand2 className="w-3.5 h-3.5" />
               Format
@@ -377,7 +377,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
             <button
               type="button"
               onClick={() => onAskAiAboutFile(activeTab.path)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#152238] border border-slate-700/70 text-cyan-300 hover:border-cyan-500/50"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-elevated border border-slate-700/70 text-cyan-300 hover:border-cyan-500/50"
             >
               <Sparkles className="w-3.5 h-3.5" />
               Audit with Gemini
@@ -409,7 +409,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
       {subMode === 'editor' && (
         <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-[600px]">
           {/* Left File Explorer */}
-          <aside className="lg:col-span-3 xl:col-span-2 border-b lg:border-b-0 lg:border-r border-slate-800/80 bg-[#0A1120] flex flex-col max-h-52 lg:max-h-none min-w-0">
+          <aside className="lg:col-span-3 xl:col-span-2 border-b lg:border-b-0 lg:border-r border-slate-800/80 bg-editor-bar flex flex-col max-h-52 lg:max-h-none min-w-0">
             <div className="px-3 py-2.5 border-b border-slate-800/80 flex items-center justify-between gap-2 text-xs">
               <span className="font-mono text-slate-300 truncate">{explorerDir}</span>
               <button
@@ -433,7 +433,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                   className={`w-full px-2.5 py-1.5 rounded-md flex items-center gap-2 text-left text-xs transition-colors ${
                     activeTabPath === entry.path
                       ? 'bg-cyan-500/15 text-cyan-200'
-                      : 'text-slate-300 hover:bg-[#152238]/60'
+                      : 'text-slate-300 hover:bg-elevated/60'
                   }`}
                 >
                   {entry.isDirectory ? (
@@ -448,16 +448,16 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
           </aside>
 
           {/* Main Editor Surface */}
-          <div className="lg:col-span-9 xl:col-span-10 flex flex-col bg-[#070D19] min-w-0">
+          <div className="lg:col-span-9 xl:col-span-10 flex flex-col bg-canvas min-w-0">
             {/* Tabs Row */}
-            <div className="flex items-center overflow-x-auto border-b border-slate-800/80 bg-[#0B1324] max-w-full">
+            <div className="flex items-center overflow-x-auto border-b border-slate-800/80 bg-subtle max-w-full">
               {tabs.map((tab) => {
                 const dirty = tab.content !== tab.savedContent;
                 return (
                   <div
                     key={tab.path}
                     className={`flex items-center border-r border-slate-800/80 text-xs whitespace-nowrap shrink-0 ${
-                      activeTabPath === tab.path ? 'bg-[#070D19] text-cyan-300' : 'text-slate-400 hover:text-slate-200'
+                      activeTabPath === tab.path ? 'bg-canvas text-cyan-300' : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
                     <button
@@ -496,14 +496,14 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
 
             {/* Find / Replace Strip */}
             {showFind && (
-              <div className="px-4 py-2 border-b border-slate-800 bg-[#0E172A] flex flex-wrap items-center gap-2 text-xs">
+              <div className="px-4 py-2 border-b border-slate-800 bg-panel flex flex-wrap items-center gap-2 text-xs">
                 <input
                   type="text"
                   aria-label="Find text"
                   value={findText}
                   onChange={(e) => setFindText(e.target.value)}
                   placeholder="Find..."
-                  className="px-2.5 py-1 rounded bg-[#070D19] border border-slate-700 text-slate-200 w-44"
+                  className="px-2.5 py-1 rounded bg-canvas border border-slate-700 text-slate-200 w-44"
                 />
                 <input
                   type="text"
@@ -511,7 +511,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                   value={replaceText}
                   onChange={(e) => setReplaceText(e.target.value)}
                   placeholder="Replace with..."
-                  className="px-2.5 py-1 rounded bg-[#070D19] border border-slate-700 text-slate-200 w-44"
+                  className="px-2.5 py-1 rounded bg-canvas border border-slate-700 text-slate-200 w-44"
                 />
                 <label className="inline-flex items-center gap-1.5 text-slate-300">
                   <input type="checkbox" checked={useRegex} onChange={(e) => setUseRegex(e.target.checked)} />
@@ -530,7 +530,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
             {/* Editor Split: Editable Code + Highlighted View */}
             {activeTab ? (
               <div className="flex-1 flex flex-col min-h-0">
-                <div className="px-4 py-1.5 border-b border-slate-800/70 bg-[#0A1120] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+                <div className="px-4 py-1.5 border-b border-slate-800/70 bg-editor-bar flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
                   <span>
                     {activeTab.path} · {activeLang?.name} · {lines.length} lines · {formatBytes(activeTab.size)} ·{' '}
                     {activeTab.lineEnding}
@@ -538,7 +538,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                   <span className="text-slate-500">{activeLang?.runtimeNote}</span>
                 </div>
                 <div className="flex-1 grid grid-cols-1 xl:grid-cols-2 min-h-[420px]">
-                  <div className="flex border-r border-slate-800/70 bg-[#070D19] overflow-auto">
+                  <div className="flex border-r border-slate-800/70 bg-canvas overflow-auto">
                     <div className="py-3 px-2.5 text-right select-none font-mono text-xs text-slate-600 border-r border-slate-800/60 leading-6">
                       {lines.map((_, i) => (
                         <div key={i}>{i + 1}</div>
@@ -565,7 +565,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                       className="flex-1 p-3 bg-transparent text-slate-100 font-mono text-xs leading-6 resize-none focus:outline-none min-h-[420px] whitespace-pre"
                     />
                   </div>
-                  <div className="hidden xl:block overflow-auto bg-[#08101E] p-3">
+                  <div className="hidden xl:block overflow-auto bg-editor-gutter p-3">
                     <p className="text-[11px] text-slate-500 mb-2">Syntax Highlighted View ({activeLang?.prismGrammar})</p>
                     {highlightedHtml ? (
                       <pre className="font-mono text-xs leading-6 whitespace-pre overflow-x-auto">
@@ -579,7 +579,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
 
                 {/* Output Console when script ran */}
                 {lastRun && (
-                  <div className="border-t border-slate-800 bg-[#0A1120] p-4 space-y-2 max-h-52 overflow-y-auto">
+                  <div className="border-t border-slate-800 bg-editor-bar p-4 space-y-2 max-h-52 overflow-y-auto">
                     <div className="flex items-center justify-between text-xs font-mono">
                       <span className="text-slate-300">
                         {lastRun.command} · {lastRun.runtime} · {lastRun.durationMs}ms
@@ -589,7 +589,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                       </span>
                     </div>
                     {lastRun.stdout && (
-                      <pre className="text-xs font-mono text-slate-200 bg-[#070D19] border border-slate-800 rounded p-2.5 whitespace-pre-wrap">
+                      <pre className="text-xs font-mono text-slate-200 bg-canvas border border-slate-800 rounded p-2.5 whitespace-pre-wrap">
                         {lastRun.stdout}
                       </pre>
                     )}
@@ -626,23 +626,23 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
             <button
               type="button"
               onClick={() => setPreviewRefreshKey((k) => k + 1)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#152238] border border-slate-700 text-xs text-slate-200 hover:border-cyan-500/50"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-xs text-slate-200 hover:border-cyan-500/50"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               Reload Preview
             </button>
           </div>
           {previewUrl ? (
-            <div className="bg-[#0E172A] border border-slate-800 rounded-xl overflow-hidden h-[560px]">
+            <div className="bg-panel border border-slate-800 rounded-xl overflow-hidden h-[560px]">
               <iframe
                 title="AI Manager Live Web Preview"
                 src={previewUrl}
                 sandbox="allow-scripts allow-forms"
-                className="w-full h-full bg-[#070D19]"
+                className="w-full h-full bg-canvas"
               />
             </div>
           ) : (
-            <div className="bg-[#0E172A] border border-slate-800 rounded-xl p-8 text-sm text-slate-400 space-y-2">
+            <div className="bg-panel border border-slate-800 rounded-xl p-8 text-sm text-slate-400 space-y-2">
               <p className="text-slate-200 font-medium">Live Preview Unavailable for Active File</p>
               <p>
                 Open an HTML/CSS/JS web project (such as <span className="font-mono text-cyan-300">projects/pulse-web-app/index.html</span>) for live browser preview. For Android APKs, use <strong>APK Explorer</strong> to inspect decoded layouts.
@@ -668,7 +668,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 aria-label="Binary file workspace path"
                 value={hexPath}
                 onChange={(e) => setHexPath(e.target.value)}
-                className="px-2.5 py-1.5 rounded-lg bg-[#0E172A] border border-slate-800 font-mono text-slate-200 w-full sm:w-64 min-w-0"
+                className="px-2.5 py-1.5 rounded-lg bg-panel border border-slate-800 font-mono text-slate-200 w-full sm:w-64 min-w-0"
               />
               <input
                 type="number"
@@ -677,7 +677,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 step={16}
                 value={hexOffsetInput}
                 onChange={(e) => setHexOffsetInput(e.target.value)}
-                className="px-2.5 py-1.5 rounded-lg bg-[#0E172A] border border-slate-800 font-mono text-slate-200 w-28"
+                className="px-2.5 py-1.5 rounded-lg bg-panel border border-slate-800 font-mono text-slate-200 w-28"
                 placeholder="Offset"
               />
               <button
@@ -691,7 +691,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
           </div>
 
           {selectedByteIdx !== null && hexData && (
-            <div className="bg-[#0E172A] border border-cyan-500/40 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="bg-panel border border-cyan-500/40 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
               <span className="font-mono text-slate-200">
                 Offset 0x{(hexData.offset + selectedByteIdx).toString(16).padStart(8, '0').toUpperCase()} · Binary:{' '}
                 {hexData.bytes[selectedByteIdx].toString(2).padStart(8, '0')}
@@ -703,7 +703,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                   maxLength={2}
                   value={byteEditHex}
                   onChange={(e) => setByteEditHex(e.target.value)}
-                  className="w-16 px-2 py-1 rounded bg-[#070D19] border border-slate-700 font-mono uppercase text-cyan-300"
+                  className="w-16 px-2 py-1 rounded bg-canvas border border-slate-700 font-mono uppercase text-cyan-300"
                 />
                 <button
                   type="button"
@@ -724,7 +724,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
           )}
 
           {hexData && (
-            <div className="bg-[#0E172A] border border-slate-800 rounded-xl p-4 overflow-x-auto font-mono text-xs">
+            <div className="bg-panel border border-slate-800 rounded-xl p-4 overflow-x-auto font-mono text-xs">
               <div className="grid grid-cols-[90px_1fr_160px] gap-4 text-slate-500 border-b border-slate-800 pb-2 mb-2 min-w-[680px]">
                 <span>Offset</span>
                 <span>00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F</span>
@@ -775,7 +775,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
       {/* Mode 4: File Comparison */}
       {subMode === 'compare' && (
         <div className="p-6 max-w-[1440px] mx-auto w-full space-y-4">
-          <form onSubmit={handleCompare} className="bg-[#0E172A] border border-slate-800 rounded-xl p-4 flex flex-wrap items-end gap-3">
+          <form onSubmit={handleCompare} className="bg-panel border border-slate-800 rounded-xl p-4 flex flex-wrap items-end gap-3">
             <div className="flex-1 min-w-[220px] space-y-1">
               <label htmlFor="cmp-left" className="text-xs text-slate-400 block">
                 Original / Left File
@@ -785,7 +785,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 type="text"
                 value={compareLeft}
                 onChange={(e) => setCompareLeft(e.target.value)}
-                className="w-full px-3 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 font-mono text-xs text-slate-200"
+                className="w-full px-3 py-1.5 rounded-lg bg-canvas border border-slate-700 font-mono text-xs text-slate-200"
               />
             </div>
             <div className="flex-1 min-w-[220px] space-y-1">
@@ -797,7 +797,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 type="text"
                 value={compareRight}
                 onChange={(e) => setCompareRight(e.target.value)}
-                className="w-full px-3 py-1.5 rounded-lg bg-[#070D19] border border-slate-700 font-mono text-xs text-slate-200"
+                className="w-full px-3 py-1.5 rounded-lg bg-canvas border border-slate-700 font-mono text-xs text-slate-200"
               />
             </div>
             <button
@@ -808,7 +808,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
             </button>
           </form>
           {diffOutput !== null && (
-            <pre className="bg-[#0E172A] border border-slate-800 rounded-xl p-4 font-mono text-xs overflow-x-auto leading-6">
+            <pre className="bg-panel border border-slate-800 rounded-xl p-4 font-mono text-xs overflow-x-auto leading-6">
               {diffOutput.split('\n').map((line, idx) => (
                 <div
                   key={idx}
@@ -846,12 +846,12 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               value={registryFilter}
               onChange={(e) => setRegistryFilter(e.target.value)}
               placeholder="Filter by language or category..."
-              className="px-3 py-1.5 rounded-lg bg-[#0E172A] border border-slate-800 text-xs text-slate-200 w-full sm:w-64"
+              className="px-3 py-1.5 rounded-lg bg-panel border border-slate-800 text-xs text-slate-200 w-full sm:w-64"
             />
           </div>
-          <div className="bg-[#0E172A] border border-slate-800 rounded-xl overflow-x-auto">
+          <div className="bg-panel border border-slate-800 rounded-xl overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="bg-[#0B1324] border-b border-slate-800 text-slate-400">
+              <thead className="bg-subtle border-b border-slate-800 text-slate-400">
                 <tr>
                   <th className="py-3 px-4 font-medium">Language</th>
                   <th className="py-3 px-3 font-medium">Category</th>
@@ -870,7 +870,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                       l.category.toLowerCase().includes(registryFilter.toLowerCase()),
                   )
                   .map((lang) => (
-                    <tr key={lang.id} className="hover:bg-[#152238]/40">
+                    <tr key={lang.id} className="hover:bg-elevated/40">
                       <td className="py-2.5 px-4 font-medium text-slate-100">
                         {lang.name}
                         <span className="block text-[11px] font-mono text-slate-500">{lang.extensions.join(', ')}</span>

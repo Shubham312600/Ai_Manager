@@ -1,0 +1,13 @@
+{
+	"appId": "com.aimanager.workstation",
+	"appName": "AI Manager",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "https",
+		"cleartext": true
+	},
+	"android": {
+		"allowMixedContent": true,
+		"backgroundColor": "#070D19"
+	}
+}

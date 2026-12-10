@@ -8,9 +8,15 @@
     "build": "vite build",
     "start": "node server.ts",
     "lint": "tsc --noEmit && eslint .",
-    "test": "tsx --test server/tests/*.test.ts"
+    "test": "tsx --test server/tests/*.test.ts",
+    "android:sync": "npm run build && npx cap sync android",
+    "android:build-apk": "npm run android:sync && cd android && ./gradlew assembleDebug",
+    "android:build-release": "npm run android:sync && cd android && ./gradlew assembleRelease"
   },
   "dependencies": {
+    "@capacitor/android": "7",
+    "@capacitor/cli": "7",
+    "@capacitor/core": "7",
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^3.9.0",
     "@tailwindcss/vite": "^4.3.5",

@@ -11,11 +11,14 @@ import {
   History,
   Home,
   Menu,
+  Monitor,
+  Moon,
   Network,
   Package,
   Puzzle,
   Settings,
   Sparkles,
+  Sun,
   Terminal,
   Wrench,
   X,
@@ -52,6 +55,13 @@ import { AiAgentView } from './components/AiAgentView';
 import { BuildTerminalLabView } from './components/BuildTerminalLabView';
 import { ArchiveCloudView } from './components/ArchiveCloudView';
 import { SystemSettingsView } from './components/SystemSettingsView';
+import {
+  applyTheme,
+  getStoredTheme,
+  saveThemePreference,
+  subscribeSystemTheme,
+  type ThemePreference,
+} from './utils/theme';
 
 interface NavGroup {
   label: string;
@@ -135,6 +145,7 @@ export default function App() {
   const [activeArchivePath, setActiveArchivePath] = useState<string | null>('apks/fieldops_sample_v1.apk');
   const [aiInitialPrompt, setAiInitialPrompt] = useState<string | null>(null);
   const [dualPaneDefault, setDualPaneDefault] = useState(true);
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() => getStoredTheme());
 
   // Cloud Auth, Drive & Bookmarks
   const [user, setUser] = useState<User | null>(null);
@@ -191,6 +202,31 @@ export default function App() {
     });
     return unsub;
   }, [refreshOverview]);
+
+  useEffect(() => {
+    applyTheme(themePreference);
+    if (themePreference !== 'system') return;
+    return subscribeSystemTheme(() => {
+      applyTheme('system');
+    });
+  }, [themePreference]);
+
+  const handleChangeTheme = useCallback(
+    (next: ThemePreference) => {
+      setThemePreference(next);
+      saveThemePreference(next);
+      applyTheme(next);
+      const label = next === 'system' ? 'System' : next === 'light' ? 'Light' : 'Dark';
+      notify(`Theme switched to ${label}`);
+    },
+    [notify],
+  );
+
+  const cycleTheme = useCallback(() => {
+    const order: ThemePreference[] = ['dark', 'light', 'system'];
+    const next = order[(order.indexOf(themePreference) + 1) % order.length];
+    handleChangeTheme(next);
+  }, [themePreference, handleChangeTheme]);
 
   const navigate = useCallback((dest: DestinationId) => {
     setDestination(dest);
@@ -341,7 +377,7 @@ export default function App() {
   const activeNavItem = NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === destination);
 
   const renderSidebarContent = (isMobileDrawer: boolean) => (
-    <div className="flex flex-col h-full bg-[#0E172A] border-r border-slate-800/90 select-none">
+    <div className="flex flex-col h-full bg-panel border-r border-slate-800/90 select-none">
       {/* Brand Header */}
       <div className="h-[52px] px-3.5 flex items-center justify-between border-b border-slate-800/90 shrink-0">
         <button
@@ -432,7 +468,7 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen h-screen w-full bg-[#070D19] text-slate-100 flex overflow-hidden">
+    <div className="min-h-screen h-screen w-full bg-canvas text-slate-100 flex overflow-hidden">
       {/* Desktop Persistent Sidebar */}
       <aside className={`hidden lg:block shrink-0 ${sidebarCollapsed ? 'w-[60px]' : 'w-[248px]'}`}>
         {renderSidebarContent(false)}
@@ -454,7 +490,7 @@ export default function App() {
       {/* Main Content Shell */}
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {/* Clean 3-Zone Top Header Bar */}
-        <header className="h-[52px] bg-[#0E172A] border-b border-slate-800/90 px-4 flex items-center justify-between gap-3 shrink-0">
+        <header className="h-[52px] bg-panel border-b border-slate-800/90 px-4 flex items-center justify-between gap-3 shrink-0">
           {/* Zone 1: Mobile toggle + Active view title */}
           <div className="flex items-center gap-2.5 min-w-0">
             <button
@@ -475,8 +511,24 @@ export default function App() {
             <span className="truncate">{activeFile || activeProject}</span>
           </div>
 
-          {/* Zone 3: Primary Action & Account */}
+          {/* Zone 3: Theme Switcher, Primary Action & Account */}
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={cycleTheme}
+              aria-label={`Theme: ${themePreference}. Click to switch theme`}
+              title={`Theme: ${themePreference.charAt(0).toUpperCase() + themePreference.slice(1)} (click to cycle Dark / Light / System)`}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-700 bg-slate-900 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              {themePreference === 'dark' ? (
+                <Moon className="w-3.5 h-3.5 text-cyan-400" />
+              ) : themePreference === 'light' ? (
+                <Sun className="w-3.5 h-3.5 text-amber-400" />
+              ) : (
+                <Monitor className="w-3.5 h-3.5 text-cyan-400" />
+              )}
+              <span className="hidden sm:inline capitalize">{themePreference}</span>
+            </button>
             {destination !== 'ai' && (
               <button
                 type="button"
@@ -598,6 +650,8 @@ export default function App() {
               driveConnected={Boolean(driveToken)}
               activeModel={overview?.activeModel || 'gemini-3.5-flash-lite'}
               dualPaneDefault={dualPaneDefault}
+              themePreference={themePreference}
+              onChangeTheme={handleChangeTheme}
               onToggleDualPaneDefault={(next) => {
                 setDualPaneDefault(next);
                 if (user) {
@@ -609,6 +663,7 @@ export default function App() {
               onConnectDrive={handleConnectDrive}
               onDisconnectDrive={handleDisconnectDrive}
               onModelChanged={handleModelChanged}
+              onBackendUrlChanged={() => void refreshOverview()}
               onNotify={notify}
             />
           )}

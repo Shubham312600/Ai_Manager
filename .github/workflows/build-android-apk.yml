@@ -1,0 +1,154 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag (defaults to v1.0.0-build.<run_number>)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    name: Build Android APK & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Node dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Build production web bundle
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
+        run: npm run build
+
+      - name: Prepare & Sync Capacitor Android project
+        run: |
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          chmod +x android/gradlew
+
+      - name: Determine release version & signing mode
+        id: meta
+        shell: bash
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version || '1.0.0'")
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+          else
+            TAG="v${PKG_VERSION}-build.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if [[ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" && -n "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" && -n "${{ secrets.ANDROID_KEY_ALIAS }}" && -n "${{ secrets.ANDROID_KEY_PASSWORD }}" ]]; then
+            echo "signed_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build signed Release APK (when keystore secrets are configured)
+        if: steps.meta.outputs.signed_release == 'true'
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > app/release.keystore
+          ./gradlew assembleRelease \
+            -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
+            -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
+          rm -f app/release.keystore
+
+      - name: Build installable Debug APK (zero-secret default)
+        if: steps.meta.outputs.signed_release != 'true'
+        working-directory: android
+        run: ./gradlew assembleDebug
+
+      - name: Package APK & SHA-256 checksum
+        id: pkg
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          TAG="${{ steps.meta.outputs.tag }}"
+          if [[ "${{ steps.meta.outputs.signed_release }}" == "true" ]]; then
+            SRC_APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+            OUT_NAME="AI-Manager-${TAG}-release.apk"
+          else
+            SRC_APK=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+            OUT_NAME="AI-Manager-${TAG}.apk"
+          fi
+          if [[ -z "$SRC_APK" || ! -f "$SRC_APK" ]]; then
+            echo "Error: APK file not found after Gradle build."
+            exit 1
+          fi
+          cp "$SRC_APK" "release-artifacts/${OUT_NAME}"
+          (cd release-artifacts && sha256sum "${OUT_NAME}" > SHA256SUMS.txt)
+          echo "apk_path=release-artifacts/${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          ls -lh release-artifacts/
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.apk_name }}
+          path: |
+            ${{ steps.pkg.outputs.apk_path }}
+            release-artifacts/SHA256SUMS.txt
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: AI Manager ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          body: |
+            ### AI Manager — Android APK Build (${{ steps.meta.outputs.tag }})
+
+            Download **`${{ steps.pkg.outputs.apk_name }}`** below to install AI Manager on Android.
+
+            - **Verify integrity:** Check `SHA256SUMS.txt` attached to this release.
+            - **Connect to your backend server:** Open **Settings → Backend Server URL** inside the app to connect the Android APK to your deployed AI Manager server (optional; defaults to same-origin when opened in a browser).
+            - **Theme support:** Switch between **Dark**, **Light**, and **System** themes anytime from the top bar or Settings.
+          files: |
+            ${{ steps.pkg.outputs.apk_path }}
+            release-artifacts/SHA256SUMS.txt
