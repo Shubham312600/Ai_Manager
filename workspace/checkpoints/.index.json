@@ -1,5 +1,33 @@
 [
   {
+    "id": "cp_1796925309016_4f8de3",
+    "label": "Before: Test patch",
+    "description": "Auto-checkpoint prior to applying patch patch_1796925309013_d85eaf",
+    "createdAt": "2026-12-10T17:55:09.022Z",
+    "files": [
+      "MainActivity.kt",
+      "_conflict_test.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1628
+  },
+  {
+    "id": "cp_1796925308207_cd1841",
+    "label": "Unit Test Snapshot",
+    "description": "Before edit",
+    "createdAt": "2026-12-10T17:55:08.218Z",
+    "files": [
+      "MainActivity.kt",
+      "_unit_test_tmp.txt",
+      "analyze.py",
+      "benchmark.js"
+    ],
+    "projectRoot": "projects/script-lab",
+    "totalBytes": 1613
+  },
+  {
     "id": "cp_1796924731108_f35ecc",
     "label": "Before: Test patch",
     "description": "Auto-checkpoint prior to applying patch patch_1796924731105_201d27",
