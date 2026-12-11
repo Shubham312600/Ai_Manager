@@ -17,7 +17,7 @@ test('localWorkstation starts cleanly empty with zero dummy projects or APKs', (
   );
 });
 
-test('localWorkstation supports file CRUD, recycle bin, checkpoints, archives, JS execution, and Live Preview', async () => {
+test('localWorkstation supports file CRUD, recycle bin, checkpoints, archives, and isolated Live Preview', async () => {
   resetLocalWorkstationForTests();
   localWorkstation.createEntry('projects', 'my-app', 'folder');
   localWorkstation.createEntry('projects/my-app', 'index.html', 'file', '<link rel="stylesheet" href="./app.css"><script src="./app.js"></script>');
@@ -29,16 +29,22 @@ test('localWorkstation supports file CRUD, recycle bin, checkpoints, archives, J
   assert.ok(html?.includes('body { color: cyan; }'));
   assert.ok(html?.includes('console.log("hello", 2 + 2);'));
 
-  // Sandboxed JS execution
-  const exec = localWorkstation.executeFile('projects/my-app/app.js');
-  assert.equal(exec.result.exitCode, 0);
-  assert.equal(exec.result.stdout, 'hello 4');
+  // Browser fallback must not execute project code in the app's own context.
+  assert.throws(
+    () => localWorkstation.executeFile('projects/my-app/app.js'),
+    /disabled until an isolated worker is configured/i,
+  );
 
-  // Terminal commands
-  const lsOut = localWorkstation.runTerminal('ls', 'projects/my-app');
-  assert.equal(lsOut.result.exitCode, 0);
-  assert.ok(lsOut.result.stdout.includes('index.html'));
-  assert.throws(() => localWorkstation.runTerminal('ls; rm -rf /'), /Shell metacharacters/);
+  // The local terminal must not simulate commands or mutate workspace state.
+  assert.throws(
+    () => localWorkstation.runTerminal('ls', 'projects/my-app'),
+    /disabled until an isolated worker is configured/i,
+  );
+
+  const runtimeStatus = localWorkstation.getRuntimes().runtimes;
+  assert.ok(runtimeStatus.length > 0);
+  assert.ok(runtimeStatus.every((runtime) => !runtime.available && !runtime.sandboxed));
+  assert.ok(runtimeStatus.every((runtime) => runtime.availabilityNote?.includes('isolated worker')));
 
   // Checkpoint + rollback
   const { checkpoint } = localWorkstation.createCheckpoint('projects/my-app', 'v1');
