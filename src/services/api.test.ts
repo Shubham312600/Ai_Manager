@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ApiBackendUnavailableError,
+  ApiHttpError,
   isBackendUnavailableError,
   isRemoteNotFoundError,
   isValidOverviewPayload,
@@ -19,6 +20,34 @@ test('parseApiJsonResponse rejects Capacitor HTML fallback responses with ApiBac
   await assert.rejects(
     () => parseApiJsonResponse(htmlResponse),
     (err: unknown) => err instanceof ApiBackendUnavailableError && isBackendUnavailableError(err),
+  );
+});
+
+test('parseApiJsonResponse preserves HTTP auth denials instead of treating them as backend outages', async () => {
+  for (const status of [401, 403]) {
+    const response = new Response('<!doctype html><html><body>Access denied</body></html>', {
+      status,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    });
+
+    await assert.rejects(
+      () => parseApiJsonResponse(response),
+      (err: unknown) => {
+        assert.ok(err instanceof ApiHttpError);
+        assert.equal(err.status, status);
+        assert.equal(isBackendUnavailableError(err), false);
+        return true;
+      },
+    );
+  }
+
+  const misleadingMessage = new Response(JSON.stringify({ error: 'Backend server unavailable' }), {
+    status: 403,
+    headers: { 'content-type': 'application/json' },
+  });
+  await assert.rejects(
+    () => parseApiJsonResponse(misleadingMessage),
+    (err: unknown) => err instanceof ApiHttpError && !isBackendUnavailableError(err),
   );
 });
 
