@@ -21,7 +21,7 @@ export class ExecutionUnavailableError extends Error {
 }
 
 function blockExecutionWithoutIsolatedWorker(): void {
-  blockExecutionWithoutIsolatedWorker();
+  throw new ExecutionUnavailableError();
 }
 
 let cachedRuntimes: DetectedRuntime[] | null = null;
