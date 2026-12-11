@@ -67,6 +67,7 @@ import {
   type AgentActiveContext,
 } from './server/services/geminiAgent.ts';
 import {
+  authorizeWorkspaceOwner,
   buildGitHubAuthorizeUrl,
   consumeOAuthState,
   createOAuthState,
@@ -137,6 +138,46 @@ app.use('/api', (req, res, next) => {
 });
 
 app.use(cookieParser());
+
+// The process currently has one shared filesystem workspace. Keep every workspace,
+// archive, APK, preview, Git import, Gemini, and execution API behind the verified
+// GitHub session and configured owner until per-user/project storage is implemented.
+const publicApiRoutes = new Set([
+  'GET /api/auth/github/url',
+  'GET /api/auth/url',
+  'GET /api/auth/github/status',
+  'POST /api/auth/github/logout',
+]);
+
+app.use('/api', (req, res, next) => {
+  if (publicApiRoutes.has(`${req.method} ${req.path}`)) {
+    return next();
+  }
+
+  const rawOrigin = req.headers.origin;
+  const requestOrigin = normalizeOrigin(rawOrigin);
+  const requestHostOrigin = normalizeOrigin(`${req.protocol}://${req.get('host')}`);
+  const originIsTrusted = Boolean(
+    requestOrigin &&
+    (ALLOWED_CROSS_ORIGINS.has(requestOrigin) || requestOrigin === requestHostOrigin),
+  );
+
+  if ((rawOrigin && !originIsTrusted) || (!rawOrigin && !['GET', 'HEAD'].includes(req.method))) {
+    return res.status(403).json({ error: 'A trusted request origin is required.' });
+  }
+
+  const sessionId = typeof req.cookies?.[OAUTH_SESSION_COOKIE] === 'string'
+    ? req.cookies[OAUTH_SESSION_COOKIE]
+    : null;
+  const session = getSessionEntry(sessionId);
+  const failure = authorizeWorkspaceOwner(session?.user?.login);
+  if (failure) {
+    return res.status(failure.status).json({ error: failure.error });
+  }
+
+  next();
+});
+
 app.use(express.json({ limit: '15mb' }));
 
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
