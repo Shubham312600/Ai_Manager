@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  authorizeWorkspaceOwner,
   consumeOAuthState,
   createOAuthState,
   deleteSessionToken,
@@ -72,18 +73,15 @@ test('renderOAuthCallbackHtml escapes script tags in error messages safely', () 
   assert.ok(html.includes('\\u003c/script>'));
 });
 
-test('workspace authorization requires an authenticated session', async () => {
-  const { authorizeWorkspaceOwner } = await import('../services/githubService.ts');
+test('workspace authorization requires an authenticated session', () => {
   assert.equal(authorizeWorkspaceOwner(null, 'owner')?.status, 401);
 });
 
-test('workspace authorization fails closed when no owner is configured', async () => {
-  const { authorizeWorkspaceOwner } = await import('../services/githubService.ts');
+test('workspace authorization fails closed when no owner is configured', () => {
   assert.equal(authorizeWorkspaceOwner('owner', ' ')?.status, 503);
 });
 
-test('workspace authorization allows only the configured GitHub owner, case-insensitively', async () => {
-  const { authorizeWorkspaceOwner } = await import('../services/githubService.ts');
+test('workspace authorization allows only the configured GitHub owner, case-insensitively', () => {
   assert.equal(authorizeWorkspaceOwner('Owner', '@owner'), null);
   assert.equal(authorizeWorkspaceOwner('another-user', 'owner')?.status, 403);
 });
