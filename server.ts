@@ -1,4 +1,5 @@
 import express from 'express';
+import { randomUUID } from 'node:crypto';
 import cookieParser from 'cookie-parser';
 import multer from 'multer';
 import path from 'node:path';
@@ -88,6 +89,7 @@ import {
   saveSessionToken,
   searchPublicGitHubRepos,
 } from './server/services/githubService.ts';
+import { UploadQuota, UploadRateLimiter } from './server/services/uploadSecurity.ts';
 import type { CompactApkAiSnapshot } from './src/utils/cloudSyncHelpers.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -166,14 +168,31 @@ app.use('/api', (req, res, next) => {
     return res.status(failure.status).json({ error: failure.error });
   }
 
+  const authenticatedUser = session?.user?.login;
+  if (!authenticatedUser) {
+    return res.status(401).json({ error: 'A verified user session is required.' });
+  }
+  res.locals.authenticatedUser = authenticatedUser.toLowerCase();
+
   next();
 });
 
 app.use(express.json({ limit: '15mb' }));
 
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+const MAX_MULTIPART_OVERHEAD_BYTES = 1024 * 1024;
+const MAX_MULTIPART_BODY_BYTES = MAX_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES;
+const CHUNK_UPLOAD_BYTES = 4 * 1024 * 1024;
 const UPLOAD_TMP_DIR = path.join(os.tmpdir(), 'ai-manager-uploads');
 fsSync.mkdirSync(UPLOAD_TMP_DIR, { recursive: true });
+
+const uploadQuota = new UploadQuota({
+  maxActiveUploadsPerOwner: 4,
+  maxActiveUploadsTotal: 4,
+  maxBytesPerOwner: MAX_UPLOAD_BYTES,
+  maxBytesTotal: MAX_UPLOAD_BYTES,
+});
+const uploadRateLimiter = new UploadRateLimiter();
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -182,12 +201,95 @@ const upload = multer({
       cb(null, UPLOAD_TMP_DIR);
     },
     filename: (_req, file, cb) => {
-      const safe = path.basename(file.originalname || 'upload.bin').replace(/[^a-zA-Z0-9._-]/g, '_');
-      cb(null, `${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${safe}`);
+      const safe = path.basename(file.originalname || 'upload.bin')
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .slice(0, 180) || 'upload.bin';
+      cb(null, randomUUID() + '_' + safe);
     },
   }),
-  limits: { fileSize: MAX_UPLOAD_BYTES },
+  limits: {
+    fileSize: MAX_UPLOAD_BYTES,
+    fieldNameSize: 100,
+    fieldSize: 64 * 1024,
+    fields: 8,
+    files: 1,
+    parts: 10,
+  },
 });
+
+function getAuthenticatedUploadOwner(res: express.Response): string | null {
+  const owner = res.locals.authenticatedUser;
+  return typeof owner === 'string' && owner.trim() ? owner.trim().toLowerCase() : null;
+}
+
+function uploadRateLimit(action: string, requestsPerMinute: number): express.RequestHandler {
+  return (_req, res, next) => {
+    const owner = getAuthenticatedUploadOwner(res);
+    if (!owner) return res.status(401).json({ error: 'A verified user session is required.' });
+
+    const result = uploadRateLimiter.consume(owner + ':' + action, requestsPerMinute, 60_000);
+    if (!result.allowed) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(result.retryAfterMs / 1000))));
+      return res.status(429).json({ error: 'Upload request rate limit exceeded. Try again shortly.' });
+    }
+    next();
+  };
+}
+
+function withMultipartUpload(fieldName: string): express.RequestHandler {
+  return (req, res, next) => {
+    const owner = getAuthenticatedUploadOwner(res);
+    if (!owner) return res.status(401).json({ error: 'A verified user session is required.' });
+
+    const contentLength = req.headers['content-length'];
+    let reservedBytes = MAX_UPLOAD_BYTES;
+    if (contentLength !== undefined) {
+      if (!/^\d+$/.test(contentLength)) {
+        return res.status(400).json({ error: 'Invalid Content-Length header.' });
+      }
+      const parsedLength = Number(contentLength);
+      if (!Number.isSafeInteger(parsedLength)) {
+        return res.status(400).json({ error: 'Invalid Content-Length header.' });
+      }
+      if (parsedLength > MAX_MULTIPART_BODY_BYTES) {
+        return res.status(413).json({ error: 'Upload request exceeds the maximum body size.' });
+      }
+      reservedBytes = Math.min(parsedLength, MAX_UPLOAD_BYTES);
+    }
+
+    const reservationId = randomUUID();
+    if (!uploadQuota.reserve(owner, reservationId, reservedBytes)) {
+      res.setHeader('Retry-After', '60');
+      return res.status(429).json({ error: 'Temporary upload storage is at capacity. Try again shortly.' });
+    }
+
+    let released = false;
+    const releaseReservation = () => {
+      if (released) return;
+      released = true;
+      uploadQuota.release(owner, reservationId);
+    };
+    res.once('finish', releaseReservation);
+    res.once('close', releaseReservation);
+
+    upload.single(fieldName)(req, res, (error: unknown) => {
+      if (error) {
+        releaseReservation();
+        return next(error);
+      }
+
+      const actualBytes = req.file?.size ?? 0;
+      if (!uploadQuota.resize(owner, reservationId, actualBytes)) {
+        const tmpPath = req.file?.path;
+        if (tmpPath) void fs.unlink(tmpPath).catch(() => {});
+        releaseReservation();
+        res.setHeader('Retry-After', '60');
+        return res.status(429).json({ error: 'Temporary upload storage is at capacity. Try again shortly.' });
+      }
+      next();
+    });
+  };
+}
 
 async function moveUploadedFile(tmpPath: string, destAbs: string): Promise<void> {
   await fs.mkdir(path.dirname(destAbs), { recursive: true });
@@ -206,6 +308,7 @@ async function moveUploadedFile(tmpPath: string, destAbs: string): Promise<void>
 
 interface ChunkUploadSession {
   id: string;
+  owner: string;
   tmpPath: string;
   targetDir: string;
   safeName: string;
@@ -213,20 +316,60 @@ interface ChunkUploadSession {
   receivedBytes: number;
   analyzeApk: boolean;
   createdAt: number;
+  lastActivityAt: number;
+  busy: boolean;
 }
 
 const activeChunkUploads = new Map<string, ChunkUploadSession>();
-const CHUNK_UPLOAD_TTL_MS = 60 * 60 * 1000;
+const CHUNK_UPLOAD_IDLE_TTL_MS = 60 * 60 * 1000;
+const CHUNK_UPLOAD_MAX_LIFETIME_MS = 6 * 60 * 60 * 1000;
+
+function isChunkUploadExpired(session: ChunkUploadSession, now = Date.now()): boolean {
+  return now - session.lastActivityAt > CHUNK_UPLOAD_IDLE_TTL_MS
+    || now - session.createdAt > CHUNK_UPLOAD_MAX_LIFETIME_MS;
+}
+
+async function discardChunkUpload(session: ChunkUploadSession): Promise<void> {
+  activeChunkUploads.delete(session.id);
+  uploadQuota.release(session.owner, session.id);
+  await fs.unlink(session.tmpPath).catch(() => {});
+}
 
 function pruneExpiredChunkUploads() {
   const now = Date.now();
-  for (const [id, session] of activeChunkUploads.entries()) {
-    if (now - session.createdAt > CHUNK_UPLOAD_TTL_MS) {
-      activeChunkUploads.delete(id);
-      void fs.unlink(session.tmpPath).catch(() => {});
+  for (const session of activeChunkUploads.values()) {
+    if (!session.busy && isChunkUploadExpired(session, now)) {
+      void discardChunkUpload(session);
     }
   }
 }
+
+async function pruneStaleUploadTempFiles(): Promise<void> {
+  try {
+    const entries = await fs.readdir(UPLOAD_TMP_DIR, { withFileTypes: true });
+    const now = Date.now();
+    const activePaths = new Set([...activeChunkUploads.values()].map((session) => session.tmpPath));
+    await Promise.all(entries.map(async (entry) => {
+      if (!entry.isFile()) return;
+      const filePath = path.join(UPLOAD_TMP_DIR, entry.name);
+      if (activePaths.has(filePath)) return;
+      try {
+        const stat = await fs.stat(filePath);
+        if (now - stat.mtimeMs > CHUNK_UPLOAD_MAX_LIFETIME_MS) {
+          await fs.unlink(filePath).catch(() => {});
+        }
+      } catch {
+        // A concurrent upload may have removed the file.
+      }
+    }));
+  } catch {
+    // The temporary directory may be unavailable during shutdown.
+  }
+}
+
+setInterval(pruneExpiredChunkUploads, 60_000).unref();
+setInterval(() => { void pruneStaleUploadTempFiles(); }, 60 * 60 * 1000).unref();
+void pruneStaleUploadTempFiles();
 
 function handleApiError(res: express.Response, err: unknown, fallbackStatus = 400) {
   const message = err instanceof Error ? err.message : String(err);
@@ -406,7 +549,7 @@ app.post('/api/files/compare', async (req, res) => {
   }
 });
 
-app.post('/api/files/upload', upload.single('file'), async (req, res) => {
+app.post('/api/files/upload', uploadRateLimit('multipart', 6), withMultipartUpload('file'), async (req, res) => {
   const tmpPath = req.file?.path;
   try {
     if (!req.file || !tmpPath) return res.status(400).json({ error: 'No file uploaded' });
@@ -421,8 +564,11 @@ app.post('/api/files/upload', upload.single('file'), async (req, res) => {
   }
 });
 
-// Chunked streaming uploads (4 MiB chunks) bypass Cloud Run's 32 MiB single-request body cap for APKs up to 2 GiB
-app.post('/api/uploads/init', async (req, res) => {
+// Chunked streaming uploads accept bounded 4 MiB pieces and bind each session to the verified owner.
+app.post('/api/uploads/init', uploadRateLimit('init', 12), async (req, res) => {
+  const owner = getAuthenticatedUploadOwner(res);
+  if (!owner) return res.status(401).json({ error: 'A verified user session is required.' });
+
   try {
     pruneExpiredChunkUploads();
     const { filename, targetDir, totalSize, analyzeApk } = req.body as {
@@ -431,36 +577,61 @@ app.post('/api/uploads/init', async (req, res) => {
       totalSize?: number;
       analyzeApk?: boolean;
     };
-    const size = Number(totalSize ?? 0);
-    if (!filename || typeof filename !== 'string') {
+    if (typeof filename !== 'string' || !filename.trim()) {
       return res.status(400).json({ error: 'filename is required' });
     }
-    if (!Number.isFinite(size) || size < 0 || size > MAX_UPLOAD_BYTES) {
+    if (filename.length > 1024) {
+      return res.status(400).json({ error: 'filename is too long.' });
+    }
+    if (!Number.isSafeInteger(totalSize) || (totalSize as number) < 0) {
+      return res.status(400).json({ error: 'totalSize must be a non-negative safe integer.' });
+    }
+    if ((totalSize as number) > MAX_UPLOAD_BYTES) {
       return res.status(413).json({ error: 'File exceeds the 2 GB maximum upload limit.' });
     }
+    if (targetDir !== undefined && (typeof targetDir !== 'string' || targetDir.length > 2048)) {
+      return res.status(400).json({ error: 'targetDir must be a valid workspace path.' });
+    }
+    if (analyzeApk !== undefined && typeof analyzeApk !== 'boolean') {
+      return res.status(400).json({ error: 'analyzeApk must be a boolean.' });
+    }
+
     await ensureWorkspaceInitialized();
-    const rawSafe = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_') || 'upload.bin';
-    const safeName = analyzeApk && !/\.(apk|apks|xapk|zip)$/i.test(rawSafe) ? `${rawSafe}.apk` : rawSafe;
-    const resolvedTargetDir = analyzeApk ? 'apks' : String(targetDir ?? 'projects');
-    // Validate destination path upfront before accepting any bytes
+    const rawSafe = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 180) || 'upload.bin';
+    const shouldAnalyzeApk = analyzeApk === true;
+    const safeName = shouldAnalyzeApk && !/\.(apk|apks|xapk|zip)$/i.test(rawSafe) ? rawSafe + '.apk' : rawSafe;
+    const resolvedTargetDir = shouldAnalyzeApk ? 'apks' : String(targetDir ?? 'projects');
     resolveSafePath(path.posix.join(resolvedTargetDir, safeName));
 
-    const uploadId = `upl_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-    fsSync.mkdirSync(UPLOAD_TMP_DIR, { recursive: true });
-    const tmpPath = path.join(UPLOAD_TMP_DIR, `${uploadId}_${safeName}`);
-    await fs.writeFile(tmpPath, Buffer.alloc(0));
+    const uploadId = randomUUID();
+    const tmpPath = path.join(UPLOAD_TMP_DIR, uploadId + '_' + safeName);
+    if (!uploadQuota.reserve(owner, uploadId, totalSize as number)) {
+      res.setHeader('Retry-After', '60');
+      return res.status(429).json({ error: 'Temporary upload storage is at capacity. Try again shortly.' });
+    }
 
+    try {
+      await fs.writeFile(tmpPath, Buffer.alloc(0), { flag: 'wx' });
+    } catch (error) {
+      uploadQuota.release(owner, uploadId);
+      throw error;
+    }
+
+    const now = Date.now();
     activeChunkUploads.set(uploadId, {
       id: uploadId,
+      owner,
       tmpPath,
       targetDir: resolvedTargetDir,
       safeName,
-      totalSize: size,
+      totalSize: totalSize as number,
       receivedBytes: 0,
-      analyzeApk: Boolean(analyzeApk),
-      createdAt: Date.now(),
+      analyzeApk: shouldAnalyzeApk,
+      createdAt: now,
+      lastActivityAt: now,
+      busy: false,
     });
-    res.json({ uploadId, chunkSize: 4 * 1024 * 1024 });
+    res.json({ uploadId, chunkSize: CHUNK_UPLOAD_BYTES });
   } catch (err) {
     handleApiError(res, err);
   }
@@ -468,61 +639,115 @@ app.post('/api/uploads/init', async (req, res) => {
 
 app.post(
   '/api/uploads/chunk',
-  express.raw({ type: 'application/octet-stream', limit: '10mb' }),
+  uploadRateLimit('chunk', 180),
+  express.raw({ type: 'application/octet-stream', limit: CHUNK_UPLOAD_BYTES }),
   async (req, res) => {
+    const owner = getAuthenticatedUploadOwner(res);
+    if (!owner) return res.status(401).json({ error: 'A verified user session is required.' });
+
+    const uploadId = typeof req.query.uploadId === 'string' ? req.query.uploadId : '';
+    if (!uploadId || uploadId.length > 64) {
+      return res.status(400).json({ error: 'A valid uploadId is required.' });
+    }
+    const session = activeChunkUploads.get(uploadId);
+    if (!session || session.owner !== owner) {
+      return res.status(404).json({ error: 'Upload session not found or expired.' });
+    }
+    if (isChunkUploadExpired(session)) {
+      await discardChunkUpload(session);
+      return res.status(404).json({ error: 'Upload session not found or expired.' });
+    }
+    if (session.busy) return res.status(409).json({ error: 'Another operation is already using this upload session.' });
+
+    const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (chunk.length === 0) return res.status(400).json({ error: 'Chunk must contain data.' });
+    if (session.receivedBytes + chunk.length > session.totalSize) {
+      await discardChunkUpload(session);
+      return res.status(413).json({ error: 'Chunk data exceeds the declared upload size.' });
+    }
+
+    session.busy = true;
+    const previousSize = session.receivedBytes;
     try {
-      const uploadId = String(req.query.uploadId ?? '');
-      const session = activeChunkUploads.get(uploadId);
-      if (!session) {
-        return res.status(404).json({ error: 'Upload session not found or expired.' });
+      const currentStat = await fs.stat(session.tmpPath);
+      if (!currentStat.isFile() || currentStat.size !== previousSize) {
+        await discardChunkUpload(session);
+        return res.status(409).json({ error: 'Upload session contents changed unexpectedly.' });
       }
-      const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-      if (session.receivedBytes + chunk.length > MAX_UPLOAD_BYTES) {
-        activeChunkUploads.delete(uploadId);
-        await fs.unlink(session.tmpPath).catch(() => {});
-        return res.status(413).json({ error: 'Upload exceeds the 2 GB maximum limit.' });
-      }
-      if (chunk.length > 0) {
-        await fs.appendFile(session.tmpPath, chunk);
-        session.receivedBytes += chunk.length;
-      }
+
+      await fs.appendFile(session.tmpPath, chunk);
+      session.receivedBytes += chunk.length;
+      session.lastActivityAt = Date.now();
       res.json({ uploadId, receivedBytes: session.receivedBytes });
     } catch (err) {
+      await fs.truncate(session.tmpPath, previousSize).catch(() => {});
       handleApiError(res, err);
+    } finally {
+      session.busy = false;
     }
   },
 );
 
-app.post('/api/uploads/complete', async (req, res) => {
-  const uploadId = String((req.body as { uploadId?: string })?.uploadId ?? '');
+app.post('/api/uploads/complete', uploadRateLimit('complete', 20), async (req, res) => {
+  const owner = getAuthenticatedUploadOwner(res);
+  if (!owner) return res.status(401).json({ error: 'A verified user session is required.' });
+
+  const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId : '';
+  if (!uploadId || uploadId.length > 64) return res.status(400).json({ error: 'A valid uploadId is required.' });
   const session = activeChunkUploads.get(uploadId);
-  if (!session) {
+  if (!session || session.owner !== owner) {
     return res.status(404).json({ error: 'Upload session not found or expired.' });
   }
-  activeChunkUploads.delete(uploadId);
+  if (isChunkUploadExpired(session)) {
+    await discardChunkUpload(session);
+    return res.status(404).json({ error: 'Upload session not found or expired.' });
+  }
+  if (session.busy) return res.status(409).json({ error: 'Another operation is already using this upload session.' });
+  if (session.receivedBytes !== session.totalSize) {
+    return res.status(409).json({
+      error: 'Upload is incomplete.',
+      expectedBytes: session.totalSize,
+      receivedBytes: session.receivedBytes,
+    });
+  }
+
+  session.busy = true;
   try {
+    const tmpStat = await fs.stat(session.tmpPath);
+    if (!tmpStat.isFile() || tmpStat.size !== session.totalSize) {
+      await discardChunkUpload(session);
+      return res.status(409).json({ error: 'Upload session contents changed unexpectedly.' });
+    }
+
     const destAbs = resolveSafePath(path.posix.join(session.targetDir, session.safeName));
     await moveUploadedFile(session.tmpPath, destAbs);
+    activeChunkUploads.delete(session.id);
+    uploadQuota.release(session.owner, session.id);
+
     const rel = toRelativeWorkspacePath(destAbs);
     const stat = await fs.stat(destAbs);
     if (session.analyzeApk) {
       const report = await analyzeApkFile(rel);
-      res.json({ path: rel, size: stat.size, report });
-    } else {
-      res.json({ path: rel, size: stat.size });
+      return res.json({ path: rel, size: stat.size, report });
     }
+    return res.json({ path: rel, size: stat.size });
   } catch (err) {
-    await fs.unlink(session.tmpPath).catch(() => {});
+    await discardChunkUpload(session);
     handleApiError(res, err);
+  } finally {
+    session.busy = false;
   }
 });
 
-app.post('/api/uploads/abort', async (req, res) => {
-  const uploadId = String((req.body as { uploadId?: string })?.uploadId ?? '');
+app.post('/api/uploads/abort', uploadRateLimit('abort', 20), async (req, res) => {
+  const owner = getAuthenticatedUploadOwner(res);
+  if (!owner) return res.status(401).json({ error: 'A verified user session is required.' });
+
+  const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId : '';
+  if (!uploadId || uploadId.length > 64) return res.status(400).json({ error: 'A valid uploadId is required.' });
   const session = activeChunkUploads.get(uploadId);
-  if (session) {
-    activeChunkUploads.delete(uploadId);
-    await fs.unlink(session.tmpPath).catch(() => {});
+  if (session && session.owner === owner && !session.busy) {
+    await discardChunkUpload(session);
   }
   res.json({ ok: true });
 });
@@ -685,13 +910,13 @@ app.get('/api/apk/list', async (_req, res) => {
   }
 });
 
-app.post('/api/apk/upload', upload.single('apk'), async (req, res) => {
+app.post('/api/apk/upload', uploadRateLimit('multipart', 6), withMultipartUpload('apk'), async (req, res) => {
   const tmpPath = req.file?.path;
   try {
     if (!req.file || !tmpPath) return res.status(400).json({ error: 'No APK file uploaded' });
     await ensureWorkspaceInitialized();
     const safeName = path.basename(req.file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_');
-    const finalName = /\.(apk|apks|xapk|zip)$/i.test(safeName) ? safeName : `${safeName}.apk`;
+    const finalName = /\.(apk|apks|xapk|zip)$/i.test(safeName) ? safeName : safeName + '.apk';
     const destAbs = path.join(APKS_DIR, finalName);
     await moveUploadedFile(tmpPath, destAbs);
     const rel = toRelativeWorkspacePath(destAbs);
@@ -702,7 +927,6 @@ app.post('/api/apk/upload', upload.single('apk'), async (req, res) => {
     handleApiError(res, err);
   }
 });
-
 app.post('/api/apk/analyze', async (req, res) => {
   try {
     const apkPath = String(req.body.apkPath ?? '');
@@ -1169,7 +1393,7 @@ async function startServer() {
   const httpServer = app.listen(PORT, '127.0.0.1', () => {
     console.log(`AI Manager workstation listening on http://127.0.0.1:${PORT}`);
   });
-  httpServer.requestTimeout = 0;
+  httpServer.requestTimeout = 30 * 60 * 1000;
   httpServer.headersTimeout = 120_000;
 }
 
