@@ -150,7 +150,8 @@ const publicApiRoutes = new Set([
 ]);
 
 app.use('/api', (req, res, next) => {
-  if (publicApiRoutes.has(`${req.method} ${req.path}`)) {
+  const apiPath = `${req.baseUrl}${req.path}`;
+  if (publicApiRoutes.has(`${req.method} ${apiPath}`)) {
     return next();
   }
 
