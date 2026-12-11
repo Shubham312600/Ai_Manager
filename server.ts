@@ -354,7 +354,7 @@ async function pruneStaleUploadTempFiles(): Promise<void> {
       const filePath = path.join(UPLOAD_TMP_DIR, entry.name);
       if (activePaths.has(filePath)) return;
       try {
-        const stat = await fs.stat(filePath);
+        const stat = await fs.lstat(filePath);
         if (now - stat.mtimeMs > CHUNK_UPLOAD_MAX_LIFETIME_MS) {
           await fs.unlink(filePath).catch(() => {});
         }
@@ -554,7 +554,7 @@ app.post('/api/files/upload', uploadRateLimit('multipart', 6), withMultipartUplo
   try {
     if (!req.file || !tmpPath) return res.status(400).json({ error: 'No file uploaded' });
     const targetDir = String(req.body.targetDir ?? 'projects');
-    const safeName = path.basename(req.file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeName = path.basename(req.file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 180) || 'upload.bin';
     const destAbs = resolveSafePath(path.posix.join(targetDir, safeName));
     await moveUploadedFile(tmpPath, destAbs);
     res.json({ path: toRelativeWorkspacePath(destAbs), size: req.file.size });
@@ -653,11 +653,11 @@ app.post(
     if (!session || session.owner !== owner) {
       return res.status(404).json({ error: 'Upload session not found or expired.' });
     }
+    if (session.busy) return res.status(409).json({ error: 'Another operation is already using this upload session.' });
     if (isChunkUploadExpired(session)) {
       await discardChunkUpload(session);
       return res.status(404).json({ error: 'Upload session not found or expired.' });
     }
-    if (session.busy) return res.status(409).json({ error: 'Another operation is already using this upload session.' });
 
     const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
     if (chunk.length === 0) return res.status(400).json({ error: 'Chunk must contain data.' });
@@ -698,11 +698,11 @@ app.post('/api/uploads/complete', uploadRateLimit('complete', 20), async (req, r
   if (!session || session.owner !== owner) {
     return res.status(404).json({ error: 'Upload session not found or expired.' });
   }
+  if (session.busy) return res.status(409).json({ error: 'Another operation is already using this upload session.' });
   if (isChunkUploadExpired(session)) {
     await discardChunkUpload(session);
     return res.status(404).json({ error: 'Upload session not found or expired.' });
   }
-  if (session.busy) return res.status(409).json({ error: 'Another operation is already using this upload session.' });
   if (session.receivedBytes !== session.totalSize) {
     return res.status(409).json({
       error: 'Upload is incomplete.',
@@ -746,7 +746,10 @@ app.post('/api/uploads/abort', uploadRateLimit('abort', 20), async (req, res) =>
   const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId : '';
   if (!uploadId || uploadId.length > 64) return res.status(400).json({ error: 'A valid uploadId is required.' });
   const session = activeChunkUploads.get(uploadId);
-  if (session && session.owner === owner && !session.busy) {
+  if (session && session.owner === owner) {
+    if (session.busy) {
+      return res.status(409).json({ error: 'Another operation is already using this upload session.' });
+    }
     await discardChunkUpload(session);
   }
   res.json({ ok: true });
@@ -915,7 +918,7 @@ app.post('/api/apk/upload', uploadRateLimit('multipart', 6), withMultipartUpload
   try {
     if (!req.file || !tmpPath) return res.status(400).json({ error: 'No APK file uploaded' });
     await ensureWorkspaceInitialized();
-    const safeName = path.basename(req.file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeName = path.basename(req.file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 180) || 'upload.bin';
     const finalName = /\.(apk|apks|xapk|zip)$/i.test(safeName) ? safeName : safeName + '.apk';
     const destAbs = path.join(APKS_DIR, finalName);
     await moveUploadedFile(tmpPath, destAbs);
