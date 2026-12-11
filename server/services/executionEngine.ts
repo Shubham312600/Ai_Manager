@@ -20,6 +20,10 @@ export class ExecutionUnavailableError extends Error {
   }
 }
 
+function blockExecutionWithoutIsolatedWorker(): void {
+  blockExecutionWithoutIsolatedWorker();
+}
+
 let cachedRuntimes: DetectedRuntime[] | null = null;
 const executionHistory: ExecutionResult[] = [];
 
@@ -131,7 +135,7 @@ export function getExecutionHistory(): ExecutionResult[] {
 }
 
 export async function executeWorkspaceFile(relativeFilePath: string): Promise<ExecutionResult> {
-  throw new ExecutionUnavailableError();
+  blockExecutionWithoutIsolatedWorker();
   const absFile = resolveSafePath(relativeFilePath);
   const ext = path.extname(absFile).toLowerCase();
   const runtimes = await detectHostRuntimes();
@@ -267,7 +271,7 @@ const SAFE_TERMINAL_COMMANDS = new Set([
 ]);
 
 export async function runConfinedTerminalCommand(rawCommand: string, cwdRel = ''): Promise<ExecutionResult> {
-  throw new ExecutionUnavailableError();
+  blockExecutionWithoutIsolatedWorker();
   const trimmed = rawCommand.trim();
   if (!trimmed) throw new Error('Empty command');
 
