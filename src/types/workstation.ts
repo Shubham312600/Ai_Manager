@@ -121,6 +121,7 @@ export interface DetectedRuntime {
   command: string;
   languages: string[];
   sandboxed: boolean;
+  availabilityNote?: string;
 }
 
 export interface ExecutionResult {
