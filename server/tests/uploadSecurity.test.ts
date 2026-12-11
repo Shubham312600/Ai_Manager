@@ -57,3 +57,17 @@ test('upload rate limiter allows the configured window then reports retry time',
   assert.equal(limiter.consume('other:chunk', 2, 1_000, 300).allowed, true);
   assert.equal(limiter.consume('owner:chunk', 2, 1_000, 1_100).allowed, true);
 });
+
+test('upload rate limiter reclaims expired keys when its tracking capacity is full', () => {
+  const limiter = new UploadRateLimiter(1);
+
+  assert.equal(limiter.consume('owner:first', 1, 100, 0).allowed, true);
+  assert.deepEqual(limiter.consume('owner:second', 1, 100, 50), {
+    allowed: false,
+    retryAfterMs: 100,
+  });
+  assert.deepEqual(limiter.consume('owner:second', 1, 100, 100), {
+    allowed: true,
+    retryAfterMs: 0,
+  });
+});
