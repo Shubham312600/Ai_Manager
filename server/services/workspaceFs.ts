@@ -318,6 +318,18 @@ const PROTECTED_ROOT_DIRS = new Set([
   'recycle_bin',
 ]);
 
+function assertCheckpointTarget(relativePath: string): string {
+  if (typeof relativePath !== 'string' || !relativePath.trim()) {
+    throw new Error('Checkpoint target must be a project directory inside the workspace.');
+  }
+  const absPath = resolveSafePath(relativePath);
+  const relative = toRelativeWorkspacePath(absPath);
+  if (absPath === WORKSPACE_ROOT || PROTECTED_ROOT_DIRS.has(relative)) {
+    throw new Error('Checkpoint target cannot be the workspace root or a protected workspace directory.');
+  }
+  return absPath;
+}
+
 async function pathExists(absPath: string): Promise<boolean> {
   try {
     await fs.lstat(absPath);
@@ -631,7 +643,9 @@ export async function listCheckpoints(): Promise<CheckpointRecord[]> {
 
 export async function createCheckpoint(projectRelPath: string, label: string, description: string): Promise<CheckpointRecord> {
   await ensureWorkspaceInitialized();
-  const absProject = resolveSafePath(projectRelPath);
+  const absProject = assertCheckpointTarget(projectRelPath);
+  const projectStat = await fs.stat(absProject);
+  if (!projectStat.isDirectory()) throw new Error('Checkpoint target must be a directory.');
   const id = `cp_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
   const snapDir = resolveSafePath(`checkpoints/${id}`);
   await fs.mkdir(snapDir, { recursive: true });
@@ -684,13 +698,14 @@ export async function createCheckpoint(projectRelPath: string, label: string, de
 }
 
 export async function rollbackCheckpoint(checkpointId: string): Promise<CheckpointRecord> {
+  await ensureWorkspaceInitialized();
   assertCheckpointId(checkpointId);
   const list = await readCheckpointsIndex();
   const record = list.find((c) => c.id === checkpointId);
   if (!record) throw new Error('Checkpoint not found');
   assertCheckpointId(record.id);
   const snapDir = resolveSafePath(`checkpoints/${record.id}`);
-  const targetAbs = resolveSafePath(record.projectRoot);
+  const targetAbs = assertCheckpointTarget(record.projectRoot);
   await fs.rm(targetAbs, { recursive: true, force: true });
   await fs.mkdir(targetAbs, { recursive: true });
   await fs.cp(snapDir, targetAbs, {
