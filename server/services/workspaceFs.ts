@@ -413,13 +413,13 @@ async function writeRecycleIndex(entries: RecycleBinEntry[]): Promise<void> {
 }
 
 function assertRecycleEntryId(id: string): void {
-  if (!/^trash_\\d+_[a-f0-9]{6}$/.test(id)) {
+  if (!/^trash_[0-9]+_[a-f0-9]{6}$/.test(id)) {
     throw new Error('Invalid recycle bin entry id');
   }
 }
 
 function assertCheckpointId(id: string): void {
-  if (!/^cp_\\d+_[a-f0-9]{6}$/.test(id)) {
+  if (!/^cp_[0-9]+_[a-f0-9]{6}$/.test(id)) {
     throw new Error('Invalid checkpoint id');
   }
 }
