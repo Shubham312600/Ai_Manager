@@ -16,10 +16,171 @@ import type {
   TapToCodeTrace,
 } from '../types/workstation';
 import { localWorkstation } from './localWorkstation';
+import {
+  deleteCloudApkRecord,
+  deleteCloudWorkspaceFile,
+  fetchCloudApkRecords,
+  fetchCloudWorkspaceFiles,
+  saveCloudApkRecord,
+  saveCloudWorkspaceFile,
+} from './firebaseClient';
+import type { CompactApkAiSnapshot } from '../utils/cloudSyncHelpers';
 
 const API_BASE_STORAGE_KEY = 'ai_manager_api_base_url_v1';
 
 let workstationMode: 'remote' | 'local' = 'remote';
+let cloudSyncUid: string | null = null;
+
+export function setCloudSyncUserId(uid: string | null): void {
+  cloudSyncUid = uid;
+}
+
+export function getCloudSyncUserId(): string | null {
+  return cloudSyncUid;
+}
+
+function isApkPath(p: string): boolean {
+  return /\.(apk|apks|xapk)$/i.test(p);
+}
+
+async function persistFileToCloudIfSignedIn(input: {
+  path: string;
+  isDirectory?: boolean;
+  isBinary?: boolean;
+  size?: number;
+  content?: string;
+  encoding?: 'utf8' | 'base64' | 'metadata-only';
+}): Promise<void> {
+  const uid = cloudSyncUid;
+  if (!uid || !input.path) return;
+  try {
+    await saveCloudWorkspaceFile(uid, input);
+  } catch (err) {
+    console.warn('Cloud workspace file sync skipped:', err instanceof Error ? err.message : err);
+  }
+}
+
+async function persistApkToCloudIfSignedIn(report: ApkAnalysisReport): Promise<void> {
+  const uid = cloudSyncUid;
+  if (!uid || !report?.originalPath) return;
+  try {
+    await saveCloudApkRecord(uid, report);
+  } catch (err) {
+    console.warn('Cloud APK record sync skipped:', err instanceof Error ? err.message : err);
+  }
+}
+
+async function deleteFileFromCloudIfSignedIn(relPath: string): Promise<void> {
+  const uid = cloudSyncUid;
+  if (!uid || !relPath) return;
+  try {
+    await deleteCloudWorkspaceFile(uid, relPath);
+    if (isApkPath(relPath)) {
+      await deleteCloudApkRecord(uid, relPath);
+    }
+  } catch (err) {
+    console.warn('Cloud file delete sync skipped:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function syncCloudWorkspaceOnSignIn(uid: string): Promise<{
+  restoredFiles: number;
+  restoredApks: number;
+  uploadedFiles: number;
+}> {
+  setCloudSyncUserId(uid);
+  const [cloudFiles, cloudApks] = await Promise.all([
+    fetchCloudWorkspaceFiles(uid).catch(() => []),
+    fetchCloudApkRecords(uid).catch(() => []),
+  ]);
+
+  const { restoredFiles, restoredApks } = localWorkstation.hydrateFromCloud(cloudFiles, cloudApks);
+
+  // If remote backend is online, ensure restored text files are also readable on the server
+  if (workstationMode === 'remote') {
+    const textFiles = cloudFiles.filter((f) => !f.isDirectory && !f.isBinary && f.encoding === 'utf8' && f.content.length > 0);
+    await Promise.all(
+      textFiles.slice(0, 40).map(async (f) => {
+        try {
+          // Only write if missing on server so we don't clobber active server edits
+          const check = await fetch(resolveApiUrl(`/api/files/read?path=${encodeURIComponent(f.path)}`));
+          if (check.status === 404) {
+            await fetch(resolveApiUrl('/api/files/write'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ path: f.path, content: f.content }),
+            });
+          }
+        } catch {
+          // Non-fatal; local mirror still serves the file via hybrid fallback
+        }
+      }),
+    );
+  }
+
+  // Push any local-only uploaded/created files & analyzed APKs up to the signed-in user's cloud account
+  const cloudFilePaths = new Set(cloudFiles.map((f) => f.path));
+  const localExportables = localWorkstation.getExportableFilesForCloud();
+  let uploadedFiles = 0;
+  for (const item of localExportables.slice(0, 50)) {
+    if (!cloudFilePaths.has(item.path)) {
+      await saveCloudWorkspaceFile(uid, item).catch(() => {});
+      uploadedFiles++;
+    }
+  }
+
+  const cloudApkPaths = new Set(cloudApks.map((a) => a.path));
+  for (const snap of localWorkstation.getAllApkSnapshots().slice(0, 10)) {
+    if (!cloudApkPaths.has(snap.originalPath)) {
+      const syntheticReport: ApkAnalysisReport = {
+        id: snap.id,
+        fileName: snap.fileName,
+        originalPath: snap.originalPath,
+        workingCopyPath: snap.originalPath,
+        fileSize: snap.fileSize,
+        sha256: snap.sha256,
+        analyzedAt: snap.analyzedAt,
+        manifest: snap.manifest,
+        entries: snap.entries.map((e) => ({
+          path: e.path,
+          name: e.path.split('/').pop() || e.path,
+          isDirectory: e.isDirectory,
+          size: e.size,
+          compressedSize: e.size,
+          compressionRatio: 0,
+        })),
+        architectures: snap.architectures,
+        nativeLibraries: snap.nativeLibraries,
+        dexFiles: snap.dexFiles,
+        resources: snap.resources,
+        layouts: snap.layouts.map((l) => ({
+          ...l,
+          rootNode: {
+            id: 'node_0',
+            viewClass: 'Root',
+            resourceId: null,
+            resourceIdHex: null,
+            text: null,
+            hint: null,
+            contentDescription: null,
+            onClick: null,
+            layoutWidth: 'match_parent',
+            layoutHeight: 'match_parent',
+            bounds: { x: 0, y: 0, w: 320, h: 560 },
+            attributes: {},
+            children: [],
+          },
+        })),
+        certificate: snap.certificate,
+        limitations: snap.limitations,
+        obfuscationDetected: snap.obfuscationDetected,
+      };
+      await saveCloudApkRecord(uid, syntheticReport).catch(() => {});
+    }
+  }
+
+  return { restoredFiles, restoredApks, uploadedFiles };
+}
 
 export function getWorkstationMode(): 'remote' | 'local' {
   return workstationMode;
@@ -417,67 +578,139 @@ export const api = {
   },
 
   readFile: (path: string) =>
-    withLocalFallback(
+    withHybridItemFallback(
       () =>
         apiJson<{ path: string; content: string; size: number; modifiedAt: string; lineEnding: 'LF' | 'CRLF'; isBinary: boolean }>(
           `/api/files/read?path=${encodeURIComponent(path)}`,
         ),
       () => localWorkstation.readFile(path),
+      () => localWorkstation.hasEntry(path),
     ),
 
-  writeFile: (path: string, content: string) =>
-    withLocalFallback(
-      () =>
-        apiJson<{ path: string; size: number; modifiedAt: string }>('/api/files/write', {
+  writeFile: async (path: string, content: string) => {
+    const res = await withLocalFallback(
+      async () => {
+        const remote = await apiJson<{ path: string; size: number; modifiedAt: string }>('/api/files/write', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ path, content }),
-        }),
+        });
+        try {
+          localWorkstation.writeFile(remote.path, content);
+        } catch {
+          // ignore local mirror quota errors
+        }
+        return remote;
+      },
       () => localWorkstation.writeFile(path, content),
-    ),
+    );
+    void persistFileToCloudIfSignedIn({
+      path: res.path,
+      isDirectory: false,
+      isBinary: false,
+      size: res.size,
+      content,
+      encoding: 'utf8',
+    });
+    return res;
+  },
 
-  createEntry: (parentPath: string, name: string, type: 'file' | 'folder', content = '') =>
-    withLocalFallback(
-      () =>
-        apiJson<{ path: string }>('/api/files/create', {
+  createEntry: async (parentPath: string, name: string, type: 'file' | 'folder', content = '') => {
+    const res = await withLocalFallback(
+      async () => {
+        const remote = await apiJson<{ path: string }>('/api/files/create', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ parentPath, name, type, content }),
-        }),
+        });
+        try {
+          if (!localWorkstation.hasEntry(remote.path)) {
+            localWorkstation.createEntry(parentPath, name, type, content);
+          }
+        } catch {
+          // ignore if already mirrored
+        }
+        return remote;
+      },
       () => localWorkstation.createEntry(parentPath, name, type, content),
-    ),
+    );
+    void persistFileToCloudIfSignedIn({
+      path: res.path,
+      isDirectory: type === 'folder',
+      isBinary: false,
+      size: type === 'folder' ? 0 : content.length,
+      content: type === 'folder' ? '' : content,
+      encoding: type === 'folder' ? 'metadata-only' : 'utf8',
+    });
+    return res;
+  },
 
-  renameEntry: (path: string, newName: string) =>
-    withLocalFallback(
-      () =>
-        apiJson<{ path: string }>('/api/files/rename', {
+  renameEntry: async (path: string, newName: string) => {
+    const res = await withHybridItemFallback(
+      async () => {
+        const remote = await apiJson<{ path: string }>('/api/files/rename', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ path, newName }),
-        }),
+        });
+        if (localWorkstation.hasEntry(path)) {
+          try {
+            localWorkstation.renameEntry(path, newName);
+          } catch {
+            // ignore
+          }
+        }
+        return remote;
+      },
       () => localWorkstation.renameEntry(path, newName),
-    ),
+      () => localWorkstation.hasEntry(path),
+    );
+    void deleteFileFromCloudIfSignedIn(path);
+    if (localWorkstation.hasEntry(res.path)) {
+      const exported = localWorkstation.getExportableFilesForCloud().find((f) => f.path === res.path);
+      if (exported) void persistFileToCloudIfSignedIn(exported);
+    }
+    return res;
+  },
 
-  transferEntry: (sourcePath: string, destDir: string, mode: 'copy' | 'move') =>
-    withLocalFallback(
-      () =>
-        apiJson<{ path: string }>('/api/files/transfer', {
+  transferEntry: async (sourcePath: string, destDir: string, mode: 'copy' | 'move') => {
+    const res = await withHybridItemFallback(
+      async () => {
+        const remote = await apiJson<{ path: string }>('/api/files/transfer', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ sourcePath, destDir, mode }),
-        }),
+        });
+        if (localWorkstation.hasEntry(sourcePath)) {
+          try {
+            localWorkstation.transferEntry(sourcePath, destDir, mode);
+          } catch {
+            // ignore
+          }
+        }
+        return remote;
+      },
       () => localWorkstation.transferEntry(sourcePath, destDir, mode),
-    ),
+      () => localWorkstation.hasEntry(sourcePath),
+    );
+    if (mode === 'move') {
+      void deleteFileFromCloudIfSignedIn(sourcePath);
+    }
+    if (localWorkstation.hasEntry(res.path)) {
+      const exported = localWorkstation.getExportableFilesForCloud().find((f) => f.path === res.path);
+      if (exported) void persistFileToCloudIfSignedIn(exported);
+    }
+    return res;
+  },
 
-  deleteEntry: (path: string, permanent = false) =>
-    withHybridItemFallback(
+  deleteEntry: async (path: string, permanent = false) => {
+    const res = await withHybridItemFallback(
       async () => {
-        const res = await apiJson<{ deleted: boolean; recycleEntry?: RecycleBinEntry }>('/api/files/delete', {
+        const remote = await apiJson<{ deleted: boolean; recycleEntry?: RecycleBinEntry }>('/api/files/delete', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ path, permanent }),
         });
-        // Keep local mirror in sync so deleted APKs/files do not resurrect
         if (localWorkstation.hasEntry(path)) {
           try {
             localWorkstation.deleteEntry(path, true);
@@ -485,11 +718,14 @@ export const api = {
             // ignore
           }
         }
-        return res;
+        return remote;
       },
       () => localWorkstation.deleteEntry(path, permanent),
       () => localWorkstation.hasEntry(path),
-    ),
+    );
+    void deleteFileFromCloudIfSignedIn(path);
+    return res;
+  },
 
   getFileProperties: (path: string) =>
     withHybridItemFallback(
@@ -500,10 +736,26 @@ export const api = {
 
   searchFiles: (q: string, path = '', content = true) =>
     withLocalFallback(
-      () =>
-        apiJson<{ matches: { path: string; name: string; isDirectory: boolean; matchLine?: number; snippet?: string }[] }>(
-          `/api/files/search?q=${encodeURIComponent(q)}&path=${encodeURIComponent(path)}&content=${content}`,
-        ),
+      async () => {
+        const remote = await apiJson<{
+          matches: { path: string; name: string; isDirectory: boolean; matchLine?: number; snippet?: string }[];
+        }>(`/api/files/search?q=${encodeURIComponent(q)}&path=${encodeURIComponent(path)}&content=${content}`);
+        try {
+          const local = localWorkstation.searchFiles(q, path, content);
+          const seen = new Set(remote.matches.map((m) => `${m.path}:${m.matchLine ?? 0}`));
+          const merged = [...remote.matches];
+          for (const m of local.matches) {
+            const key = `${m.path}:${m.matchLine ?? 0}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              merged.push(m);
+            }
+          }
+          return { matches: merged.slice(0, 120) };
+        } catch {
+          return remote;
+        }
+      },
       () => localWorkstation.searchFiles(q, path, content),
     ),
 
@@ -518,18 +770,24 @@ export const api = {
     ),
 
   patchHex: (path: string, offset: number, bytes: number[]) =>
-    withLocalFallback(
-      () =>
-        apiJson<{ path: string; totalSize: number }>('/api/files/hex/patch', {
+    withHybridItemFallback(
+      async () => {
+        const remote = await apiJson<{ path: string; totalSize: number }>('/api/files/hex/patch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ path, offset, bytes }),
-        }),
+        });
+        if (localWorkstation.hasEntry(path)) {
+          await localWorkstation.patchHex(path, offset, bytes).catch(() => {});
+        }
+        return remote;
+      },
       () => localWorkstation.patchHex(path, offset, bytes),
+      () => localWorkstation.hasEntry(path),
     ),
 
   compareFiles: (leftPath: string, rightPath: string) =>
-    withLocalFallback(
+    withHybridItemFallback(
       () =>
         apiJson<{ left: { path: string; content: string }; right: { path: string; content: string }; unifiedDiff: string }>(
           '/api/files/compare',
@@ -540,18 +798,19 @@ export const api = {
           },
         ),
       () => localWorkstation.compareFiles(leftPath, rightPath),
+      () => localWorkstation.hasEntry(leftPath) && localWorkstation.hasEntry(rightPath),
     ),
 
-  uploadFile: async (file: File, targetDir = 'projects', onProgress?: (progress: UploadProgressInfo) => void) =>
-    withLocalFallback(
+  uploadFile: async (file: File, targetDir = 'projects', onProgress?: (progress: UploadProgressInfo) => void) => {
+    const res = await withLocalFallback(
       async () => {
         if (file.size > MAX_UPLOAD_SIZE_BYTES) {
           throw new Error('File exceeds the 2 GB maximum upload limit.');
         }
-        const isApkLike = /\.(apk|apks|xapk)$/i.test(file.name);
-        let res: { path: string; size: number };
+        const isApkLike = isApkPath(file.name);
+        let uploaded: { path: string; size: number };
         if (file.size > CHUNK_UPLOAD_THRESHOLD_BYTES || isApkLike) {
-          res = await uploadViaChunks<{ path: string; size: number }>(file, {
+          uploaded = await uploadViaChunks<{ path: string; size: number }>(file, {
             targetDir,
             analyzeApk: false,
             onProgress,
@@ -560,20 +819,36 @@ export const api = {
           const form = new FormData();
           form.append('file', file);
           form.append('targetDir', targetDir);
-          res = await apiJson<{ path: string; size: number }>('/api/files/upload', { method: 'POST', body: form });
+          uploaded = await apiJson<{ path: string; size: number }>('/api/files/upload', { method: 'POST', body: form });
           onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
         }
-        if (isApkLike) {
-          await localWorkstation.mirrorUploadedApkFile(file, res.path).catch(() => {});
-        }
-        return res;
+        // Always mirror EVERY uploaded file locally so it never disappears on backend toggle/restart
+        await localWorkstation.mirrorUploadedFile(file, uploaded.path).catch(() => {});
+        return uploaded;
       },
       async () => {
-        const res = await localWorkstation.uploadFile(file, targetDir);
+        const uploaded = await localWorkstation.uploadFile(file, targetDir);
         onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
-        return res;
+        return uploaded;
       },
-    ),
+    );
+
+    // Automatically save uploaded file to the signed-in user's Firestore account
+    const exported = localWorkstation.getExportableFilesForCloud().find((f) => f.path === res.path);
+    if (exported) {
+      void persistFileToCloudIfSignedIn(exported);
+    } else {
+      void persistFileToCloudIfSignedIn({
+        path: res.path,
+        isDirectory: false,
+        isBinary: true,
+        size: res.size,
+        content: '',
+        encoding: 'metadata-only',
+      });
+    }
+    return res;
+  },
 
   listRecycleBin: () =>
     withLocalFallback(
@@ -684,37 +959,55 @@ export const api = {
       },
       () => localWorkstation.listApks(),
     ),
-  uploadApk: async (file: File, onProgress?: (progress: UploadProgressInfo) => void) =>
-    withLocalFallback(
+  uploadApk: async (file: File, onProgress?: (progress: UploadProgressInfo) => void) => {
+    const res = await withLocalFallback(
       async () => {
         if (file.size > MAX_UPLOAD_SIZE_BYTES) {
           throw new Error('APK exceeds the 2 GB maximum upload limit.');
         }
-        const res = await uploadViaChunks<{ path: string; report: ApkAnalysisReport }>(file, {
+        const uploaded = await uploadViaChunks<{ path: string; report: ApkAnalysisReport }>(file, {
           targetDir: 'apks',
           analyzeApk: true,
           onProgress,
         });
-        await localWorkstation.mirrorUploadedApkFile(file, res.path).catch(() => {});
-        return res;
+        await localWorkstation.mirrorUploadedApkFile(file, uploaded.path).catch(() => {});
+        localWorkstation.cacheApkReport(uploaded.report);
+        return uploaded;
       },
       async () => {
-        const res = await localWorkstation.uploadApk(file);
+        const uploaded = await localWorkstation.uploadApk(file);
         onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
-        return res;
+        return uploaded;
       },
-    ),
-  analyzeApk: (apkPath: string) =>
-    withHybridItemFallback(
-      () =>
-        apiJson<{ report: ApkAnalysisReport }>('/api/apk/analyze', {
+    );
+    void persistApkToCloudIfSignedIn(res.report);
+    void persistFileToCloudIfSignedIn({
+      path: res.path,
+      isDirectory: false,
+      isBinary: true,
+      size: res.report.fileSize,
+      content: '',
+      encoding: 'metadata-only',
+    });
+    return res;
+  },
+  analyzeApk: async (apkPath: string) => {
+    const res = await withHybridItemFallback(
+      async () => {
+        const remote = await apiJson<{ report: ApkAnalysisReport }>('/api/apk/analyze', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ apkPath }),
-        }),
+        });
+        localWorkstation.cacheApkReport(remote.report);
+        return remote;
+      },
       () => localWorkstation.analyzeApk(apkPath),
-      () => localWorkstation.hasEntry(apkPath),
-    ),
+      () => localWorkstation.hasEntry(apkPath) || Boolean(localWorkstation.getApkSnapshot(apkPath)),
+    );
+    void persistApkToCloudIfSignedIn(res.report);
+    return res;
+  },
   readApkEntry: (apkPath: string, entryPath: string) =>
     withHybridItemFallback(
       () =>
@@ -728,13 +1021,13 @@ export const api = {
       () => localWorkstation.readApkEntry(apkPath, entryPath),
       () => localWorkstation.hasEntry(apkPath),
     ),
-  traceApkElement: (apkId: string, layoutFile: string, nodeId: string) =>
+  traceApkElement: (apkId: string, layoutFile: string, nodeId: string, apkPath?: string) =>
     withHybridItemFallback(
       () =>
         apiJson<{ trace: TapToCodeTrace }>('/api/apk/trace', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ apkId, layoutFile, nodeId }),
+          body: JSON.stringify({ apkId, layoutFile, nodeId, apkPath }),
         }),
       () => localWorkstation.traceApkElement(apkId, layoutFile, nodeId),
       () => localWorkstation.hasAnalyzedApk(apkId),
@@ -744,6 +1037,7 @@ export const api = {
     modifications: { entryPath: string; content: string; encoding?: 'utf8' | 'axml' }[],
     signerAlias = 'aimanager-dev-key',
     resourceOverrides?: Record<string, string>,
+    apkPath?: string,
   ) =>
     withHybridItemFallback(
       () =>
@@ -758,7 +1052,7 @@ export const api = {
         }>('/api/apk/repackage', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ apkId, modifications, signerAlias, resourceOverrides }),
+          body: JSON.stringify({ apkId, apkPath, modifications, signerAlias, resourceOverrides }),
         }),
       () => localWorkstation.repackageApk(apkId, modifications, signerAlias),
       () => localWorkstation.hasAnalyzedApk(apkId),
@@ -813,12 +1107,45 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model }),
     }),
-  chatWithAgent: (
+  chatWithAgent: async (
     prompt: string,
     history: { role: 'user' | 'assistant'; content: string }[],
-    activeContext: { activeFile?: string; activeProject?: string; activeApk?: string },
-  ) =>
-    apiJson<{
+    activeContext: {
+      activeFile?: string;
+      activeProject?: string;
+      activeApk?: string;
+      availableApks?: string[];
+      apkSnapshots?: CompactApkAiSnapshot[];
+    },
+  ) => {
+    // Automatically enrich context with local/cloud APK snapshots so Gemini can inspect & recall ANY uploaded APK
+    const localApks = localWorkstation.listApks().apks.map((a) => a.path);
+    const mergedApkPaths = Array.from(
+      new Set([...(activeContext.availableApks || []), ...localApks, ...(activeContext.activeApk ? [activeContext.activeApk] : [])]),
+    );
+    let snapshots = activeContext.apkSnapshots ?? localWorkstation.getAllApkSnapshots();
+
+    // If activeApk is in localWorkstation but not yet analyzed into a snapshot, decode it on the fly!
+    if (
+      activeContext.activeApk &&
+      !snapshots.some((s) => s.originalPath === activeContext.activeApk) &&
+      localWorkstation.hasEntry(activeContext.activeApk)
+    ) {
+      try {
+        await localWorkstation.analyzeApk(activeContext.activeApk);
+        snapshots = localWorkstation.getAllApkSnapshots();
+      } catch {
+        // non-fatal
+      }
+    }
+
+    // Prioritize activeApk snapshot first, cap to 4 snapshots to keep HTTP body compact
+    const sortedSnapshots = [
+      ...snapshots.filter((s) => s.originalPath === activeContext.activeApk),
+      ...snapshots.filter((s) => s.originalPath !== activeContext.activeApk),
+    ].slice(0, 4);
+
+    return apiJson<{
       reply: string;
       model: string;
       toolCalls: AgentToolCallLog[];
@@ -827,8 +1154,17 @@ export const api = {
     }>('/api/gemini/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt, history, activeContext }),
-    }),
+      body: JSON.stringify({
+        prompt,
+        history,
+        activeContext: {
+          ...activeContext,
+          availableApks: mergedApkPaths,
+          apkSnapshots: sortedSnapshots,
+        },
+      }),
+    });
+  },
   getProjectIndex: (projectPath = 'projects', refresh = false) =>
     withLocalFallback(
       () =>
@@ -850,12 +1186,14 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ filePath, errorContext }),
     }),
-  runProjectAudit: (targetPath: string) =>
-    apiJson<{ report: ProjectAuditReport }>('/api/gemini/audit', {
+  runProjectAudit: (targetPath: string) => {
+    const apkSnapshot = isApkPath(targetPath) ? localWorkstation.getApkSnapshot(targetPath) : null;
+    return apiJson<{ report: ProjectAuditReport }>('/api/gemini/audit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targetPath }),
-    }),
+      body: JSON.stringify({ targetPath, apkSnapshot }),
+    });
+  },
   listAudits: () =>
     withLocalFallback(
       () => apiJson<{ audits: ProjectAuditReport[] }>('/api/gemini/audits'),
@@ -895,9 +1233,9 @@ export const api = {
 };
 
 export function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.max(0, Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024))));
   const val = bytes / Math.pow(1024, i);
   return `${val >= 10 || i === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[i]}`;
 }

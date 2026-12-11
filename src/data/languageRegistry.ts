@@ -518,6 +518,16 @@ export function mergeRuntimesWithRegistry(runtimes: DetectedRuntime[]): Language
           : `Runtime not detected on current host (${lang.name} execution unavailable).`,
       };
     }
+    if (lang.id === 'c') {
+      return {
+        ...lang,
+        executable: canExec,
+        compilable: canExec,
+        runtimeNote: canExec
+          ? 'Compiles and executes via host GCC/G++ in confined sandbox.'
+          : lang.runtimeNote,
+      };
+    }
     return lang;
   });
 }

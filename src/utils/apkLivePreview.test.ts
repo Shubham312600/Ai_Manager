@@ -104,3 +104,20 @@ test('resolveApkResourceValue resolves hex and typed resource references', () =>
   assert.equal(resolveApkResourceValue('@0x7f0e0001', SAMPLE_RESOURCES), 'FieldOps Live Console');
   assert.equal(resolveApkResourceValue('Plain Text', SAMPLE_RESOURCES), 'Plain Text');
 });
+
+test('parseAndroidLayoutXml handles > inside quoted attributes and findNodeLineInXml skips comments', () => {
+  const xmlWithCommentAndArrow = `<?xml version="1.0" encoding="utf-8"?>
+<!-- <Button android:text="Commented out widget" /> -->
+<LinearLayout android:orientation="vertical">
+  <Button android:text="Next > Continue" />
+</LinearLayout>`;
+
+  const parsed = parseAndroidLayoutXml(xmlWithCommentAndArrow, []);
+  assert.equal(parsed.error, null);
+  assert.equal(parsed.nodeCount, 2);
+  assert.equal(parsed.rootNode!.children[0].text, 'Next > Continue');
+
+  const buttonLine = findNodeLineInXml(xmlWithCommentAndArrow, 'node_2');
+  assert.equal(buttonLine, 4);
+});
+

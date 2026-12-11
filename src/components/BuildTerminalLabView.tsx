@@ -86,16 +86,14 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
         const [info, rt] = await Promise.all([api.inspectBuild(projectPath), api.getRuntimes(false)]);
         setBuildInfo(info);
         setExecHistory(rt.history);
-        if (!activeResult && rt.history.length > 0) {
-          setActiveResult(rt.history[0]);
-        }
+        setActiveResult((prev) => prev ?? (rt.history.length > 0 ? rt.history[0] : null));
       } catch (err) {
         onNotify(err instanceof Error ? err.message : 'Failed to inspect project build configuration', 'error');
       } finally {
         setLoadingBuild(false);
       }
     },
-    [activeResult, onNotify],
+    [onNotify],
   );
 
   const loadCheckpoints = useCallback(async () => {
@@ -286,7 +284,7 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
 
               <div>
                 <div className="text-xs font-medium text-slate-400 uppercase tracking-wider mb-2">
-                  Runnable Scripts in {activeProject}
+                  Runnable Scripts in {selectedBuildProject || 'workspace'}
                 </div>
                 {buildInfo && buildInfo.runnableFiles.length > 0 ? (
                   <div className="divide-y divide-slate-800/80 border border-slate-800 rounded-md bg-slate-950/60">

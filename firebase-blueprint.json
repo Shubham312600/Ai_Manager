@@ -140,6 +140,125 @@
         }
       },
       "required": ["ownerId", "role", "content", "model", "error", "clientTimestamp", "createdAt"]
+    },
+    "WorkspaceFile": {
+      "title": "WorkspaceFile",
+      "description": "User-uploaded or edited workspace file synced to their private account.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "isDirectory": {
+          "type": "boolean"
+        },
+        "isBinary": {
+          "type": "boolean"
+        },
+        "size": {
+          "type": "integer"
+        },
+        "content": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120000
+        },
+        "encoding": {
+          "type": "string",
+          "enum": ["utf8", "base64", "metadata-only"]
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "path", "name", "isDirectory", "isBinary", "size", "content", "encoding", "updatedAt"]
+    },
+    "ApkRecord": {
+      "title": "ApkRecord",
+      "description": "Uploaded APK metadata and reverse-engineering analysis snapshot synced per user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "packageName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "versionName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "versionCode": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "appLabel": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "fileSize": {
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "summaryJson": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 180000
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "path",
+        "fileName",
+        "packageName",
+        "versionName",
+        "versionCode",
+        "appLabel",
+        "fileSize",
+        "sha256",
+        "summaryJson",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -158,6 +277,14 @@
     "/users/{userId}/chatMessages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
       "description": "User-owned Gemini Autonomous Agent conversation history."
+    },
+    "/users/{userId}/workspaceFiles/{fileId}": {
+      "schema": { "$ref": "#/entities/WorkspaceFile" },
+      "description": "User-owned uploaded and edited workspace files."
+    },
+    "/users/{userId}/apkRecords/{apkId}": {
+      "schema": { "$ref": "#/entities/ApkRecord" },
+      "description": "User-owned APK catalog and reverse-engineering analysis snapshots."
     }
   }
 }

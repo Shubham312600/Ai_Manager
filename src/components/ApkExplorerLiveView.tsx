@@ -93,6 +93,7 @@ export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
 
   // Cache last valid parsed layout tree per screen so malformed XML never blanks the preview
   const lastValidTreeRef = useRef<Record<string, ApkLayoutNode>>({});
+  const entryLoadSeqRef = useRef(0);
 
   useEffect(() => {
     setActiveLayoutIdx(0);
@@ -155,12 +156,15 @@ export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
   }, [report.entries, entryFilter]);
 
   const handleOpenApkEntry = async (entryPath: string) => {
+    const reqId = ++entryLoadSeqRef.current;
     setSelectedEntryPath(entryPath);
     setEntryViewerState({ loading: true, error: null, data: null });
     try {
       const data = await api.readApkEntry(report.originalPath, entryPath);
+      if (entryLoadSeqRef.current !== reqId) return;
       setEntryViewerState({ loading: false, error: null, data });
     } catch (err) {
+      if (entryLoadSeqRef.current !== reqId) return;
       setEntryViewerState({
         loading: false,
         error: err instanceof Error ? err.message : 'Failed to extract APK entry',
@@ -197,7 +201,7 @@ export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
 
   // Extract live app label from edited Manifest XML so editing android:label reflects instantly in preview
   const liveAppLabel = useMemo(() => {
-    const match = manifestDraft.match(/<application[\s\S]*?android:label="([^"]+)"/);
+    const match = manifestDraft.match(/<application\b[^>]*?android:label="([^"]+)"/);
     return match?.[1] || report.manifest.appLabel;
   }, [manifestDraft, report.manifest.appLabel]);
 
@@ -238,7 +242,7 @@ export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
     setSelectedNodeId(node.id);
     setTracing(true);
     try {
-      const res = await api.traceApkElement(report.id, activeScreen.layoutFile, node.id);
+      const res = await api.traceApkElement(report.id, activeScreen.layoutFile, node.id, report.originalPath);
       setTrace(res.trace);
     } catch {
       // Newly inserted live nodes won't exist in original cached APK tree yet — clear stale trace cleanly
@@ -306,6 +310,7 @@ export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
         modifications,
         'aimanager-dev-key',
         resourceOverrideCount > 0 ? resourceOverrides : undefined,
+        report.originalPath,
       );
       setRebuildSummary(res);
       onWorkspaceMutated?.();
@@ -884,7 +889,10 @@ export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
                         <div className="flex items-center justify-between gap-2">
                           <button
                             type="button"
-                            onClick={() => setPanelBTab('smali')}
+                            onClick={() => {
+                              setSelectedDexClassName(cand.className);
+                              setPanelBTab('smali');
+                            }}
                             className="font-mono text-cyan-300 hover:underline truncate text-left"
                           >
                             {cand.methodName}()

@@ -99,6 +99,58 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidWorkspaceFile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'path', 'name', 'isDirectory', 'isBinary', 'size', 'content', 'encoding', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'path', 'name', 'isDirectory', 'isBinary', 'size', 'content', 'encoding', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.path is string
+        && data.path.size() >= 1 && data.path.size() <= 300
+        && data.name is string
+        && data.name.size() >= 1 && data.name.size() <= 160
+        && data.isDirectory is bool
+        && data.isBinary is bool
+        && data.size is int
+        && data.size >= 0 && data.size <= 2147483648
+        && data.content is string
+        && data.content.size() <= 120000
+        && data.encoding is string
+        && data.encoding in ['utf8', 'base64', 'metadata-only']
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidApkRecord(data, userId) {
+      return data.keys().hasAll(['ownerId', 'path', 'fileName', 'packageName', 'versionName', 'versionCode', 'appLabel', 'fileSize', 'sha256', 'summaryJson', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'path', 'fileName', 'packageName', 'versionName', 'versionCode', 'appLabel', 'fileSize', 'sha256', 'summaryJson', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.path is string
+        && data.path.size() >= 1 && data.path.size() <= 300
+        && data.fileName is string
+        && data.fileName.size() >= 1 && data.fileName.size() <= 180
+        && data.packageName is string
+        && data.packageName.size() <= 200
+        && data.versionName is string
+        && data.versionName.size() <= 64
+        && data.versionCode is string
+        && data.versionCode.size() <= 32
+        && data.appLabel is string
+        && data.appLabel.size() <= 160
+        && data.fileSize is int
+        && data.fileSize >= 0 && data.fileSize <= 2147483648
+        && data.sha256 is string
+        && data.sha256.size() <= 128
+        && data.summaryJson is string
+        && data.summaryJson.size() <= 180000
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
       allow list: if false;
@@ -154,6 +206,42 @@ service cloud.firestore {
           && incoming().createdAt == request.time;
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(messageId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /workspaceFiles/{fileId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(fileId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(fileId)
+          && isValidWorkspaceFile(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(fileId)
+          && isValidWorkspaceFile(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['path', 'name', 'isDirectory', 'isBinary', 'size', 'content', 'encoding', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(fileId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /apkRecords/{apkId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(apkId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(apkId)
+          && isValidApkRecord(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(apkId)
+          && isValidApkRecord(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['path', 'fileName', 'packageName', 'versionName', 'versionCode', 'appLabel', 'fileSize', 'sha256', 'summaryJson', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(apkId) && existing().ownerId == request.auth.uid;
       }
     }
   }

@@ -16,7 +16,12 @@ import {
   inspectProjectBuildCapabilities,
   runConfinedTerminalCommand,
 } from './executionEngine.ts';
-import { analyzeApkFile, listWorkspaceApks, traceLayoutElementToCode } from './apkEngine.ts';
+import {
+  analyzeApkFile,
+  listWorkspaceApks,
+  readApkEntryContent,
+  traceLayoutElementToCodeAsync,
+} from './apkEngine.ts';
 import type {
   AgentToolCallLog,
   AuditFinding,
@@ -26,6 +31,15 @@ import type {
   ProjectIndexMap,
   StagedPatch,
 } from '../../src/types/workstation';
+import type { CompactApkAiSnapshot } from '../../src/utils/cloudSyncHelpers.ts';
+
+export interface AgentActiveContext {
+  activeFile?: string;
+  activeProject?: string;
+  activeApk?: string;
+  availableApks?: string[];
+  apkSnapshots?: CompactApkAiSnapshot[];
+}
 
 export const REQUESTED_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 
@@ -219,6 +233,18 @@ export async function buildProjectIndex(projectPath = 'projects', forceRefresh =
 
   await walk(normalizedKey, 0);
 
+  // Also include workspace/apks so the agent always sees uploaded APKs in the project index
+  if (normalizedKey === 'projects' || normalizedKey === '') {
+    try {
+      const workspaceApks = await listWorkspaceApks();
+      for (const a of workspaceApks) {
+        if (!apkFiles.includes(a.path)) apkFiles.push(a.path);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   const map: ProjectIndexMap = {
     projectPath: normalizedKey,
     indexedAt: new Date().toISOString(),
@@ -396,20 +422,26 @@ export async function resolveStagedPatch(
       );
     }
 
-    // Snapshot project before writing so rollback is always guaranteed
+    // Snapshot project before writing so rollback is always guaranteed (if folder exists)
     const projectRoot = patch.filePath.startsWith('projects/')
       ? patch.filePath.split('/').slice(0, 2).join('/')
       : 'projects';
-    const cp = await createCheckpoint(
-      projectRoot,
-      `Before: ${patch.title}`,
-      `Auto-checkpoint prior to applying patch ${patch.id}`,
-    );
+    let checkpointId: string | undefined;
+    try {
+      const cp = await createCheckpoint(
+        projectRoot,
+        `Before: ${patch.title}`,
+        `Auto-checkpoint prior to applying patch ${patch.id}`,
+      );
+      checkpointId = cp.id;
+    } catch {
+      // New folder or file outside existing project directory: write file directly without failing
+    }
     await writeTextFile(patch.filePath, patch.modifiedContent);
     patch.status = 'applied';
     patch.conflictDetected = false;
     invalidateProjectIndexCache();
-    return { patch, checkpointId: cp.id };
+    return { patch, checkpointId };
   }
 
   // revert
@@ -434,6 +466,9 @@ export function deriveWorkflowStages(toolCalls: AgentToolCallLog[], stagedPatchI
     names.has('search_files') ||
     names.has('inspect_build_capabilities') ||
     names.has('inspect_apk') ||
+    names.has('read_apk_entry') ||
+    names.has('inspect_apk_dex_class') ||
+    names.has('search_apk') ||
     names.has('trace_apk_element') ||
     names.has('list_apks');
   if (inspected) stages.push('Inspect');
@@ -474,8 +509,11 @@ export const AGENT_TOOL_DESCRIPTIONS: { name: string; summary: string }[] = [
   { name: 'run_code', summary: 'Execute scripts (.js, .ts, .py, .sh, .c, .cpp) in sandbox' },
   { name: 'run_terminal', summary: 'Run allowlisted build/test commands in workspace' },
   { name: 'inspect_build_capabilities', summary: 'Check real host compilers, runtimes & build files' },
-  { name: 'list_apks', summary: 'List imported Android APK artifacts' },
-  { name: 'inspect_apk', summary: 'Decode AXML manifest, resources, layouts & DEX/Smali' },
+  { name: 'list_apks', summary: 'List imported, local, and cloud-synced Android APK artifacts' },
+  { name: 'inspect_apk', summary: 'Decode AXML manifest, permissions, resources, layouts & DEX/Smali' },
+  { name: 'read_apk_entry', summary: 'Read internal APK XML/AXML, assets, JSON, or hex preview' },
+  { name: 'inspect_apk_dex_class', summary: 'Decompile/reconstruct Smali & pseudo-Java for DEX classes' },
+  { name: 'search_apk', summary: 'Search DEX classes, methods, strings, ARSC & XML inside an APK' },
   { name: 'trace_apk_element', summary: 'Trace APK UI widget to R.id, handler & DEX evidence' },
 ];
 
@@ -620,7 +658,7 @@ const AGENT_TOOLS: FunctionDeclaration[] = [
   },
   {
     name: 'list_apks',
-    description: 'List all imported APK files available in workspace/apks.',
+    description: 'List all imported, on-device, and cloud-synced Android APK artifacts available for reverse engineering.',
     parameters: {
       type: Type.OBJECT,
       properties: {},
@@ -629,13 +667,61 @@ const AGENT_TOOLS: FunctionDeclaration[] = [
   {
     name: 'inspect_apk',
     description:
-      'Inspect an imported APK file in workspace/apks and return real decoded AXML manifest, permissions, components, resources, layouts, DEX classes, Smali/pseudo-Java summary, and explicit limitations.',
+      'Inspect an imported or synced APK and return real decoded AXML AndroidManifest.xml, permissions, components, native libs, certificate, resources, layouts, DEX classes, and limitations.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        apkPath: { type: Type.STRING, description: 'Workspace-relative path to an imported APK in "apks/".' },
+        apkPath: {
+          type: Type.STRING,
+          description: 'Workspace-relative APK path (e.g. "apks/app.apk"), filename, or leave empty to inspect the active/first APK.',
+        },
       },
-      required: ['apkPath'],
+      required: [],
+    },
+  },
+  {
+    name: 'read_apk_entry',
+    description:
+      'Read any internal file inside an APK (decoded binary AXML such as AndroidManifest.xml or res/layout/*.xml, assets/*, JSON, JS, HTML, or hex preview for binaries).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        apkPath: { type: Type.STRING, description: 'Workspace-relative APK path (or leave empty for active APK).' },
+        entryPath: {
+          type: Type.STRING,
+          description: 'Internal ZIP path inside the APK, e.g. "AndroidManifest.xml", "res/layout/activity_main.xml", or "assets/config.json".',
+        },
+      },
+      required: ['entryPath'],
+    },
+  },
+  {
+    name: 'inspect_apk_dex_class',
+    description:
+      'Inspect specific DEX classes inside an APK by class name or method substring, returning reconstructed Smali, reconstructed pseudo-Java, fields, methods, and referenced strings.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        apkPath: { type: Type.STRING, description: 'Workspace-relative APK path (or leave empty for active APK).' },
+        classQuery: {
+          type: Type.STRING,
+          description: 'Full or partial class name, package, or method name (e.g. "MainActivity", "Auth", "onClick").',
+        },
+      },
+      required: ['classQuery'],
+    },
+  },
+  {
+    name: 'search_apk',
+    description:
+      'Search inside an APK across DEX class names, method names, DEX string pools, ARSC resources, decoded AndroidManifest.xml, layout XMLs, and archive entry paths.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        apkPath: { type: Type.STRING, description: 'Workspace-relative APK path (or leave empty for active APK).' },
+        query: { type: Type.STRING, description: 'Keyword, URL, API endpoint, permission, class, method, or resource string to search for.' },
+      },
+      required: ['query'],
     },
   },
   {
@@ -646,6 +732,7 @@ const AGENT_TOOLS: FunctionDeclaration[] = [
       type: Type.OBJECT,
       properties: {
         apkId: { type: Type.STRING, description: 'APK report ID returned by inspect_apk.' },
+        apkPath: { type: Type.STRING, description: 'Optional workspace-relative APK path to auto-reload if cache is cold.' },
         layoutFile: { type: Type.STRING, description: 'Layout XML path inside the APK, e.g. "res/layout/activity_main.xml".' },
         nodeId: { type: Type.STRING, description: 'Layout node ID from inspect_apk layout tree.' },
       },
@@ -659,10 +746,200 @@ function formatNumberedContent(content: string, maxChars = 22_000): string {
   return lines.map((line, i) => `${i + 1}: ${line}`).join('\n');
 }
 
-async function executeAgentTool(
+function findApkSnapshot(
+  snapshots: CompactApkAiSnapshot[] | undefined,
+  query?: string,
+): CompactApkAiSnapshot | undefined {
+  if (!snapshots || snapshots.length === 0) return undefined;
+  const q = (query ?? '').trim().toLowerCase();
+  if (!q) return snapshots[0];
+  return (
+    snapshots.find((s) => s.originalPath.toLowerCase() === q) ??
+    snapshots.find((s) => s.fileName.toLowerCase() === q) ??
+    snapshots.find((s) => s.id.toLowerCase() === q) ??
+    snapshots.find((s) => s.manifest.packageName.toLowerCase() === q) ??
+    snapshots.find(
+      (s) =>
+        s.originalPath.toLowerCase().includes(q) ||
+        s.fileName.toLowerCase().includes(q) ||
+        s.manifest.packageName.toLowerCase().includes(q),
+    )
+  );
+}
+
+async function resolveApkDataForTool(
+  requestedApkPath: string,
+  activeContext?: AgentActiveContext,
+): Promise<{
+  source: 'disk' | 'snapshot';
+  apkPath: string;
+  id: string;
+  fileName: string;
+  manifest: CompactApkAiSnapshot['manifest'];
+  architectures: string[];
+  nativeLibraries: string[];
+  certificate: CompactApkAiSnapshot['certificate'];
+  obfuscationDetected: boolean;
+  dexFiles: CompactApkAiSnapshot['dexFiles'];
+  resources: CompactApkAiSnapshot['resources'];
+  layouts: Array<{
+    layoutFile: string;
+    screenName: string;
+    linkedActivity: string | null;
+    rawXml: string;
+    childNodes?: Array<{
+      id: string;
+      viewClass: string;
+      resourceId: string | null;
+      text: string | null;
+      onClick: string | null;
+    }>;
+  }>;
+  entries: Array<{ path: string; size: number; isDirectory: boolean }>;
+  limitations: string[];
+}> {
+  const candidatePath =
+    requestedApkPath.trim() ||
+    activeContext?.activeApk?.trim() ||
+    activeContext?.apkSnapshots?.[0]?.originalPath ||
+    (await listWorkspaceApks())[0]?.path ||
+    '';
+
+  if (candidatePath) {
+    try {
+      const report = await analyzeApkFile(candidatePath);
+      return {
+        source: 'disk',
+        apkPath: report.originalPath,
+        id: report.id,
+        fileName: report.fileName,
+        manifest: report.manifest,
+        architectures: report.architectures,
+        nativeLibraries: report.nativeLibraries,
+        certificate: report.certificate,
+        obfuscationDetected: report.obfuscationDetected,
+        dexFiles: report.dexFiles,
+        resources: report.resources,
+        layouts: report.layouts.map((l) => ({
+          layoutFile: l.layoutFile,
+          screenName: l.screenName,
+          linkedActivity: l.linkedActivity,
+          rawXml: l.rawXml,
+          childNodes: l.rootNode.children.map((n) => ({
+            id: n.id,
+            viewClass: n.viewClass,
+            resourceId: n.resourceId,
+            text: n.text,
+            onClick: n.onClick,
+          })),
+        })),
+        entries: report.entries.map((e) => ({ path: e.path, size: e.size, isDirectory: e.isDirectory })),
+        limitations: report.limitations,
+      };
+    } catch {
+      // Fall through to client/cloud snapshot or filename match on disk
+    }
+  }
+
+  // Try matching by filename on disk if user passed bare filename like "demo.apk"
+  const diskApks = await listWorkspaceApks();
+  const diskMatch = requestedApkPath.trim()
+    ? diskApks.find(
+        (a) =>
+          a.path.toLowerCase() === requestedApkPath.trim().toLowerCase() ||
+          a.name.toLowerCase() === requestedApkPath.trim().toLowerCase() ||
+          a.path.toLowerCase().includes(requestedApkPath.trim().toLowerCase()),
+      )
+    : diskApks[0];
+  if (diskMatch) {
+    const report = await analyzeApkFile(diskMatch.path);
+    return {
+      source: 'disk',
+      apkPath: report.originalPath,
+      id: report.id,
+      fileName: report.fileName,
+      manifest: report.manifest,
+      architectures: report.architectures,
+      nativeLibraries: report.nativeLibraries,
+      certificate: report.certificate,
+      obfuscationDetected: report.obfuscationDetected,
+      dexFiles: report.dexFiles,
+      resources: report.resources,
+      layouts: report.layouts.map((l) => ({
+        layoutFile: l.layoutFile,
+        screenName: l.screenName,
+        linkedActivity: l.linkedActivity,
+        rawXml: l.rawXml,
+        childNodes: l.rootNode.children.map((n) => ({
+          id: n.id,
+          viewClass: n.viewClass,
+          resourceId: n.resourceId,
+          text: n.text,
+          onClick: n.onClick,
+        })),
+      })),
+      entries: report.entries.map((e) => ({ path: e.path, size: e.size, isDirectory: e.isDirectory })),
+      limitations: report.limitations,
+    };
+  }
+
+  // Seamless fallback to client/cloud-synced CompactApkAiSnapshot
+  const snap = findApkSnapshot(activeContext?.apkSnapshots, requestedApkPath || activeContext?.activeApk);
+  if (snap) {
+    return {
+      source: 'snapshot',
+      apkPath: snap.originalPath,
+      id: snap.id,
+      fileName: snap.fileName,
+      manifest: snap.manifest,
+      architectures: snap.architectures,
+      nativeLibraries: snap.nativeLibraries,
+      certificate: snap.certificate,
+      obfuscationDetected: snap.obfuscationDetected,
+      dexFiles: snap.dexFiles,
+      resources: snap.resources,
+      layouts: snap.layouts.map((l) => ({
+        layoutFile: l.layoutFile,
+        screenName: l.screenName,
+        linkedActivity: l.linkedActivity,
+        rawXml: l.rawXml,
+      })),
+      entries: snap.entries,
+      limitations: snap.limitations,
+    };
+  }
+
+  throw new Error(
+    'No APK found in workspace or synced APK snapshots. Import an APK in APK Workshop or File Manager first.',
+  );
+}
+
+export function sanitizeConversationHistory(
+  history?: { role: 'user' | 'assistant'; content: string }[],
+): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
+  const out: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+  for (const h of (history ?? []).slice(-20)) {
+    const text = (h.content ?? '').trim();
+    if (!text) continue;
+    const role: 'user' | 'model' = h.role === 'assistant' ? 'model' : 'user';
+    const prev = out[out.length - 1];
+    if (prev && prev.role === role) {
+      prev.parts[0].text = `${prev.parts[0].text}\n\n${text}`;
+    } else {
+      out.push({ role, parts: [{ text }] });
+    }
+  }
+  while (out.length > 0 && out[0].role !== 'user') {
+    out.shift();
+  }
+  return out;
+}
+
+export async function executeAgentTool(
   toolName: string,
   args: Record<string, unknown>,
   stagedIds: string[],
+  activeContext?: AgentActiveContext,
 ): Promise<{ result: unknown; log: AgentToolCallLog }> {
   const start = Date.now();
   const id = `tc_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
@@ -750,59 +1027,258 @@ async function executeAgentTool(
       const activeCount = runtimes.filter((r) => r.available).length;
       summary = `Inspected ${info.projectPath} (${activeCount}/${runtimes.length} host runtimes available)`;
     } else if (toolName === 'list_apks') {
-      const apks = await listWorkspaceApks();
-      result = { apks };
-      summary = `Found ${apks.length} APK(s) in workspace/apks`;
+      const diskApks = await listWorkspaceApks();
+      const byPath = new Map<
+        string,
+        {
+          path: string;
+          name: string;
+          size: number;
+          source: string;
+          packageName?: string;
+          appLabel?: string;
+          versionName?: string;
+        }
+      >();
+      for (const a of diskApks) {
+        byPath.set(a.path, { path: a.path, name: a.name, size: a.size, source: 'disk' });
+      }
+      for (const snap of activeContext?.apkSnapshots ?? []) {
+        const existing = byPath.get(snap.originalPath);
+        byPath.set(snap.originalPath, {
+          path: snap.originalPath,
+          name: snap.fileName,
+          size: existing?.size ?? snap.fileSize,
+          source: existing ? 'disk+snapshot' : 'client-snapshot',
+          packageName: snap.manifest.packageName,
+          appLabel: snap.manifest.appLabel,
+          versionName: snap.manifest.versionName,
+        });
+      }
+      for (const rel of activeContext?.availableApks ?? []) {
+        if (!byPath.has(rel)) {
+          byPath.set(rel, {
+            path: rel,
+            name: rel.split('/').pop() || rel,
+            size: 0,
+            source: 'client-index',
+          });
+        }
+      }
+      const apks = Array.from(byPath.values());
+      result = { activeApk: activeContext?.activeApk ?? null, apks };
+      summary = `Found ${apks.length} APK(s) (disk + synced snapshots)`;
     } else if (toolName === 'inspect_apk') {
-      const apkPath = String(args.apkPath || '');
-      const target = apkPath || (await listWorkspaceApks())[0]?.path;
-      if (!target) throw new Error('No APK found in workspace/apks');
-      const report = await analyzeApkFile(target);
+      const data = await resolveApkDataForTool(String(args.apkPath ?? ''), activeContext);
       result = {
-        apkId: report.id,
-        fileName: report.fileName,
-        originalPath: report.originalPath,
-        workingCopyPath: report.workingCopyPath,
-        packageName: report.manifest.packageName,
-        versionName: report.manifest.versionName,
-        minSdkVersion: report.manifest.minSdkVersion,
-        targetSdkVersion: report.manifest.targetSdkVersion,
-        sourceKind: report.manifest.sourceKind,
-        permissions: report.manifest.permissions,
-        activities: report.manifest.activities,
-        services: report.manifest.services,
-        receivers: report.manifest.receivers,
-        providers: report.manifest.providers,
-        dexClasses: report.dexFiles.flatMap((d) =>
-          d.classes.map((c) => ({
-            dexFile: d.name,
-            className: c.className,
-            superClass: c.superClass,
-            methods: c.methods.map((m) => `${m.name}${m.prototype}`),
-          })),
-        ),
-        layouts: report.layouts.map((l) => ({
+        apkId: data.id,
+        source: data.source,
+        fileName: data.fileName,
+        originalPath: data.apkPath,
+        packageName: data.manifest.packageName,
+        appLabel: data.manifest.appLabel,
+        versionName: data.manifest.versionName,
+        versionCode: data.manifest.versionCode,
+        minSdkVersion: data.manifest.minSdkVersion,
+        targetSdkVersion: data.manifest.targetSdkVersion,
+        debuggable: data.manifest.debuggable,
+        sourceKind: data.manifest.sourceKind,
+        obfuscationDetected: data.obfuscationDetected,
+        architectures: data.architectures,
+        nativeLibraries: data.nativeLibraries.slice(0, 40),
+        certificate: data.certificate,
+        manifestXml: data.manifest.rawDecodedXml.slice(0, 8000),
+        permissions: data.manifest.permissions,
+        activities: data.manifest.activities,
+        services: data.manifest.services,
+        receivers: data.manifest.receivers,
+        providers: data.manifest.providers,
+        dexSummary: data.dexFiles.map((d) => ({
+          dexFile: d.name,
+          version: d.version,
+          classCount: d.classCount,
+          methodCount: d.methodCount,
+          stringCount: d.stringCount,
+        })),
+        dexClasses: data.dexFiles
+          .flatMap((d) =>
+            d.classes.map((c) => ({
+              dexFile: d.name,
+              className: c.className,
+              superClass: c.superClass,
+              fieldCount: c.fields.length,
+              methods: c.methods.slice(0, 15).map((m) => `${m.name}${m.prototype}`),
+            })),
+          )
+          .slice(0, 80),
+        layouts: data.layouts.slice(0, 20).map((l) => ({
           layoutFile: l.layoutFile,
           screenName: l.screenName,
           linkedActivity: l.linkedActivity,
-          childNodes: l.rootNode.children.map((n) => ({
-            id: n.id,
-            viewClass: n.viewClass,
-            resourceId: n.resourceId,
-            text: n.text,
-            onClick: n.onClick,
-          })),
+          childNodes: l.childNodes?.slice(0, 30),
+          xmlExcerpt: l.rawXml.slice(0, 1200),
         })),
-        resourceCount: report.resources.length,
-        sampleResources: report.resources.slice(0, 20),
-        limitations: report.limitations,
+        resourceCount: data.resources.length,
+        sampleResources: data.resources.slice(0, 80),
+        entryCount: data.entries.length,
+        sampleEntries: data.entries.slice(0, 80),
+        limitations: data.limitations,
       };
-      summary = `Inspected APK ${report.fileName} (${report.manifest.packageName}, ${report.layouts.length} layouts)`;
+      summary = `Inspected APK ${data.fileName} (${data.manifest.packageName}, ${data.dexFiles.reduce((s, d) => s + d.classes.length, 0)} decoded DEX classes, ${data.layouts.length} layouts)`;
+    } else if (toolName === 'read_apk_entry') {
+      const entryPath = String(args.entryPath ?? '').replace(/^\/+/, '');
+      if (!entryPath) throw new Error('entryPath is required');
+      const data = await resolveApkDataForTool(String(args.apkPath ?? ''), activeContext);
+      if (data.source === 'disk') {
+        const contentRes = await readApkEntryContent(data.apkPath, entryPath);
+        result = {
+          apkPath: data.apkPath,
+          entryPath: contentRes.entryPath,
+          size: contentRes.size,
+          isBinary: contentRes.isBinary,
+          decodedFromAxml: contentRes.decodedFromAxml,
+          numberedContent: contentRes.isBinary
+            ? contentRes.content.slice(0, 8000)
+            : formatNumberedContent(contentRes.content, 18_000),
+        };
+        summary = `Read APK entry ${entryPath} from ${data.fileName} (${contentRes.size} bytes)`;
+      } else {
+        if (entryPath === 'AndroidManifest.xml') {
+          result = {
+            apkPath: data.apkPath,
+            entryPath,
+            decodedFromAxml: data.manifest.sourceKind === 'decoded-axml',
+            numberedContent: formatNumberedContent(data.manifest.rawDecodedXml, 18_000),
+          };
+          summary = `Read decoded AndroidManifest.xml from synced snapshot ${data.fileName}`;
+        } else {
+          const layout = data.layouts.find((l) => l.layoutFile === entryPath || l.layoutFile.endsWith(`/${entryPath}`));
+          if (!layout) {
+            throw new Error(
+              `Entry "${entryPath}" is not cached in the cloud snapshot for "${data.fileName}". Available snapshot XMLs: AndroidManifest.xml, ${data.layouts.map((l) => l.layoutFile).join(', ') || 'none'}.`,
+            );
+          }
+          result = {
+            apkPath: data.apkPath,
+            entryPath: layout.layoutFile,
+            decodedFromAxml: true,
+            numberedContent: formatNumberedContent(layout.rawXml, 18_000),
+          };
+          summary = `Read layout ${layout.layoutFile} from synced snapshot ${data.fileName}`;
+        }
+      }
+    } else if (toolName === 'inspect_apk_dex_class') {
+      const classQuery = String(args.classQuery ?? '').trim().toLowerCase();
+      if (!classQuery) throw new Error('classQuery is required');
+      const data = await resolveApkDataForTool(String(args.apkPath ?? ''), activeContext);
+      const allClasses = data.dexFiles.flatMap((d) =>
+        d.classes.map((c) => ({ dexFile: d.name, ...c })),
+      );
+      const exact = allClasses.filter((c) => c.className.toLowerCase() === classQuery);
+      const matched =
+        exact.length > 0
+          ? exact
+          : allClasses.filter(
+              (c) =>
+                c.className.toLowerCase().includes(classQuery) ||
+                c.methods.some((m) => m.name.toLowerCase().includes(classQuery)) ||
+                c.fields.some((f) => f.name.toLowerCase().includes(classQuery)),
+            );
+      result = {
+        apkPath: data.apkPath,
+        query: String(args.classQuery),
+        totalMatches: matched.length,
+        classes: matched.slice(0, 4).map((c) => ({
+          dexFile: c.dexFile,
+          className: c.className,
+          superClass: c.superClass,
+          fields: c.fields.slice(0, 40),
+          methods: c.methods.slice(0, 40),
+          referencedStrings: c.referencedStrings.slice(0, 25),
+          reconstructedSmali: c.reconstructedSmali.slice(0, 6000),
+          reconstructedPseudoJava: c.reconstructedPseudoJava.slice(0, 6000),
+        })),
+      };
+      summary = `Matched ${matched.length} DEX class(es) for "${String(args.classQuery)}" in ${data.fileName}`;
+    } else if (toolName === 'search_apk') {
+      const query = String(args.query ?? '').trim().toLowerCase();
+      if (!query) throw new Error('query is required');
+      const data = await resolveApkDataForTool(String(args.apkPath ?? ''), activeContext);
+      const matchedClasses = data.dexFiles
+        .flatMap((d) =>
+          d.classes
+            .filter(
+              (c) =>
+                c.className.toLowerCase().includes(query) ||
+                c.methods.some((m) => m.name.toLowerCase().includes(query)) ||
+                c.referencedStrings.some((s) => s.toLowerCase().includes(query)),
+            )
+            .map((c) => ({
+              dexFile: d.name,
+              className: c.className,
+              matchedMethods: c.methods.filter((m) => m.name.toLowerCase().includes(query)).map((m) => m.name).slice(0, 10),
+            })),
+        )
+        .slice(0, 25);
+      const matchedStrings = data.dexFiles
+        .flatMap((d) =>
+          d.strings.filter((s) => s.toLowerCase().includes(query)).map((s) => ({ dexFile: d.name, value: s })),
+        )
+        .slice(0, 40);
+      const matchedResources = data.resources
+        .filter(
+          (r) =>
+            r.name.toLowerCase().includes(query) ||
+            r.value.toLowerCase().includes(query) ||
+            r.idHex.toLowerCase().includes(query),
+        )
+        .slice(0, 25);
+      const matchedManifestLines = data.manifest.rawDecodedXml
+        .split('\n')
+        .map((text, idx) => ({ line: idx + 1, text }))
+        .filter((l) => l.text.toLowerCase().includes(query))
+        .slice(0, 20);
+      const matchedLayouts = data.layouts
+        .map((l) => ({
+          layoutFile: l.layoutFile,
+          lines: l.rawXml
+            .split('\n')
+            .map((text, idx) => ({ line: idx + 1, text }))
+            .filter((row) => row.text.toLowerCase().includes(query))
+            .slice(0, 10),
+        }))
+        .filter((l) => l.lines.length > 0)
+        .slice(0, 10);
+      const matchedEntries = data.entries
+        .filter((e) => e.path.toLowerCase().includes(query))
+        .slice(0, 30);
+
+      const totalHits =
+        matchedClasses.length +
+        matchedStrings.length +
+        matchedResources.length +
+        matchedManifestLines.length +
+        matchedLayouts.length +
+        matchedEntries.length;
+
+      result = {
+        apkPath: data.apkPath,
+        query: String(args.query),
+        totalHits,
+        matchedClasses,
+        matchedStrings,
+        matchedResources,
+        matchedManifestLines,
+        matchedLayouts,
+        matchedEntries,
+      };
+      summary = `Found ${totalHits} hit(s) for "${String(args.query)}" inside ${data.fileName}`;
     } else if (toolName === 'trace_apk_element') {
-      const trace = traceLayoutElementToCode(
+      const trace = await traceLayoutElementToCodeAsync(
         String(args.apkId ?? ''),
         String(args.layoutFile ?? ''),
         String(args.nodeId ?? ''),
+        args.apkPath ? String(args.apkPath) : activeContext?.activeApk,
       );
       result = trace;
       summary = `Traced ${trace.selectedElement.viewClass} (${trace.candidates.length} candidate handler(s))`;
@@ -823,40 +1299,47 @@ async function executeAgentTool(
   }
 }
 
-function buildAutonomousAgentInstruction(activeContext?: {
-  activeFile?: string;
-  activeProject?: string;
-  activeApk?: string;
-}): string {
+function buildAutonomousAgentInstruction(activeContext?: AgentActiveContext): string {
+  const apkSummaries = (activeContext?.apkSnapshots ?? []).map((s) => {
+    const dexClasses = s.dexFiles.reduce((sum, d) => sum + d.classes.length, 0);
+    return `- ${s.originalPath} | package=${s.manifest.packageName} | label="${s.manifest.appLabel}" | v${s.manifest.versionName} (${s.manifest.versionCode}) | perms=${s.manifest.permissions.length} | activities=${s.manifest.activities.length} | layouts=${s.layouts.length} | decodedDexClasses=${dexClasses}`;
+  });
+
   return [
     'AI MANAGER — GEMINI AUTONOMOUS DEVELOPMENT AGENT',
     '',
     '1. ROLE & CORE OPERATING RULES',
-    '- You are the central autonomous software engineering agent of AI Manager.',
-    '- Inspect existing workspace files and project structure with real tools before proposing changes.',
+    '- You are the central autonomous software engineering & Android APK reverse-engineering agent of AI Manager.',
+    '- Inspect existing workspace files, APKs, and project structure with real tools before answering or proposing changes.',
     '- Never assume a file, class, method, dependency, or runtime exists without checking.',
     '- Preserve existing architecture and working features; make targeted edits instead of full rewrites.',
     '- NEVER fabricate code execution, build outputs, test results, or file contents.',
     '- NEVER report success unless the relevant tool call actually succeeded. Clearly report limitations when a toolchain (e.g. Android emulator, ADB, JDK/Gradle) is unavailable.',
     '',
     '2. AUTONOMOUS CODING WORKFLOW (9 STEPS)',
-    'Follow: (1) Understand -> (2) Inspect (use build_project_index / read_file / search_files) -> (3) Plan -> (4) Implement (create_checkpoint for major edits, then propose_patch for every file edit) -> (5) Review -> (6) Test (run_code / run_terminal / inspect_build_capabilities) -> (7) Repair (capture actual stderr/exitCode, diagnose root cause, stage minimal fix; avoid infinite loops) -> (8) Verify -> (9) Report.',
+    'Follow: (1) Understand -> (2) Inspect (use build_project_index / read_file / search_files / inspect_apk) -> (3) Plan -> (4) Implement (create_checkpoint for major edits, then propose_patch for every file edit) -> (5) Review -> (6) Test (run_code / run_terminal / inspect_build_capabilities) -> (7) Repair (capture actual stderr/exitCode, diagnose root cause, stage minimal fix; avoid infinite loops) -> (8) Verify -> (9) Report.',
     '',
     '3. LIVE CODE MODIFICATION & SECURITY',
     '- All file modifications MUST go through propose_patch so the original file is preserved, a unified diff + SHA-256 conflict hash is generated, and the user can approve, reject, or revert in Live Change View.',
     '- Never claim a staged patch is already applied to disk until the user approves it.',
     '- Protect secrets: never print API keys, tokens, passwords, or signing keys.',
     '',
-    '4. APK REVERSE-ENGINEERING & LIVE DEBUGGING',
-    '- Use list_apks, inspect_apk, and trace_apk_element to decode AXML manifests, resources, layouts, DEX classes, and Tap-to-Code handler mappings with evidence.',
+    '4. APK REVERSE-ENGINEERING & RECALL (CRITICAL)',
+    '- You HAVE direct tool access to uploaded, on-device, and cloud-synced APKs via: list_apks, inspect_apk, read_apk_entry, inspect_apk_dex_class, search_apk, and trace_apk_element.',
+    '- NEVER tell the user you cannot access or reverse engineer an uploaded APK. Always call list_apks / inspect_apk / search_apk / inspect_apk_dex_class / read_apk_entry to read real decoded AXML manifests, layouts, ARSC resources, and DEX Smali/pseudo-Java.',
+    '- Remember and recall previously inspected APKs and findings across conversation turns; if the user refers to "the apk", "this apk", or an earlier finding, re-query or reference the exact active/loaded APK path.',
     '- Clearly distinguish original source code, reconstructed DEX/Smali/pseudo-Java, and AI explanations.',
     '- Never promise recovery of exact original source when absent from the APK, and preserve original APKs.',
     '',
     '5. RESPONSE STYLE (CONCISE & TECHNICAL)',
-    'Structure technical coding reports clearly covering: What you understood, What you inspected (with real file paths, symbols & line numbers), What you planned/staged, What tests/commands you actually ran, Verification status, and Remaining limitations.',
+    'Structure technical coding and reverse-engineering reports clearly covering: What you understood, What you inspected (with real file paths, APK entries, DEX classes, symbols & line numbers), What you planned/staged, What tests/commands you actually ran, Verification status, and Remaining limitations.',
     activeContext?.activeFile ? `Active open file: ${activeContext.activeFile}` : '',
     activeContext?.activeProject ? `Active project folder: ${activeContext.activeProject}` : '',
     activeContext?.activeApk ? `Active APK: ${activeContext.activeApk}` : '',
+    activeContext?.availableApks && activeContext.availableApks.length > 0
+      ? `Available workspace APKs: ${activeContext.availableApks.join(', ')}`
+      : '',
+    apkSummaries.length > 0 ? `Loaded/Synced APK Snapshots Ready for Tools:\n${apkSummaries.join('\n')}` : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -865,7 +1348,7 @@ function buildAutonomousAgentInstruction(activeContext?: {
 export async function runGeminiAgentTurn(params: {
   prompt: string;
   history?: { role: 'user' | 'assistant'; content: string }[];
-  activeContext?: { activeFile?: string; activeProject?: string; activeApk?: string };
+  activeContext?: AgentActiveContext;
 }): Promise<{
   reply: string;
   model: string;
@@ -880,14 +1363,14 @@ export async function runGeminiAgentTurn(params: {
 
   const systemInstruction = buildAutonomousAgentInstruction(params.activeContext);
 
-  const contents: Array<Record<string, unknown>> = [];
-  for (const h of (params.history ?? []).slice(-8)) {
-    contents.push({
-      role: h.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: h.content }],
-    });
+  const contents: Array<Record<string, unknown>> = sanitizeConversationHistory(params.history);
+  // Avoid consecutive user turns if history happened to end on a user turn
+  const lastTurn = contents[contents.length - 1] as { role?: string; parts?: Array<{ text: string }> } | undefined;
+  if (lastTurn && lastTurn.role === 'user' && lastTurn.parts?.[0]) {
+    lastTurn.parts[0].text = `${lastTurn.parts[0].text}\n\n${params.prompt}`;
+  } else {
+    contents.push({ role: 'user', parts: [{ text: params.prompt }] });
   }
-  contents.push({ role: 'user', parts: [{ text: params.prompt }] });
 
   // Bounded autonomous engineering loop (max 8 tool rounds — never infinite!)
   let finalReply = '';
@@ -915,7 +1398,12 @@ export async function runGeminiAgentTurn(params: {
       contents.push(candidateContent as unknown as Record<string, unknown>);
       const responseParts: Array<Record<string, unknown>> = [];
       for (const call of calls) {
-        const exec = await executeAgentTool(call.name ?? '', (call.args as Record<string, unknown>) ?? {}, stagedIds);
+        const exec = await executeAgentTool(
+          call.name ?? '',
+          (call.args as Record<string, unknown>) ?? {},
+          stagedIds,
+          params.activeContext,
+        );
         toolLogs.push(exec.log);
         responseParts.push({
           functionResponse: {
@@ -984,40 +1472,114 @@ export async function runAutoDebugRepair(params: {
   };
 }
 
-export async function runStructuredProjectAudit(targetRelPath: string): Promise<ProjectAuditReport> {
+export async function runStructuredProjectAudit(
+  targetRelPath: string,
+  apkSnapshot?: CompactApkAiSnapshot | null,
+): Promise<ProjectAuditReport> {
   const ai = createGeminiClient();
   const model = selectedModel;
 
-  // Gather real files under targetRelPath (bounded to 12 text files)
   const collectedFiles: { path: string; content: string }[] = [];
-  async function gather(relPath: string, depth: number) {
-    if (depth > 3 || collectedFiles.length >= 12) return;
+  const isApkTarget = /\.(apk|apks|xapk)$/i.test(targetRelPath) || Boolean(apkSnapshot);
+
+  if (isApkTarget) {
+    let data: Awaited<ReturnType<typeof resolveApkDataForTool>>;
     try {
-      const dir = await listDirectory(relPath);
-      for (const e of dir.entries) {
-        if (collectedFiles.length >= 12) break;
-        if (e.isDirectory) {
-          await gather(e.path, depth + 1);
-        } else if (e.mimeCategory === 'code' || e.mimeCategory === 'text') {
-          try {
-            const f = await readTextFile(e.path);
-            if (!f.isBinary) {
-              collectedFiles.push({ path: f.path, content: formatNumberedContent(f.content, 6000) });
+      data = await resolveApkDataForTool(targetRelPath, {
+        activeApk: targetRelPath,
+        apkSnapshots: apkSnapshot ? [apkSnapshot] : undefined,
+      });
+    } catch (err) {
+      throw new Error(
+        `Could not inspect APK "${targetRelPath}" for audit: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    collectedFiles.push({
+      path: `${data.apkPath}::AndroidManifest.xml`,
+      content: formatNumberedContent(data.manifest.rawDecodedXml, 10_000),
+    });
+    collectedFiles.push({
+      path: `${data.apkPath}::APK_METADATA.json`,
+      content: JSON.stringify(
+        {
+          packageName: data.manifest.packageName,
+          versionName: data.manifest.versionName,
+          versionCode: data.manifest.versionCode,
+          minSdkVersion: data.manifest.minSdkVersion,
+          targetSdkVersion: data.manifest.targetSdkVersion,
+          debuggable: data.manifest.debuggable,
+          obfuscationDetected: data.obfuscationDetected,
+          permissions: data.manifest.permissions,
+          activities: data.manifest.activities,
+          services: data.manifest.services,
+          receivers: data.manifest.receivers,
+          providers: data.manifest.providers,
+          architectures: data.architectures,
+          certificate: data.certificate,
+        },
+        null,
+        2,
+      ),
+    });
+    for (const l of data.layouts.slice(0, 5)) {
+      collectedFiles.push({
+        path: `${data.apkPath}::${l.layoutFile}`,
+        content: formatNumberedContent(l.rawXml, 4000),
+      });
+    }
+    const dexSummaryLines = data.dexFiles.flatMap((d) =>
+      d.classes.slice(0, 60).map(
+        (c) =>
+          `[${d.name}] ${c.className} extends ${c.superClass} | methods: ${c.methods
+            .slice(0, 10)
+            .map((m) => m.name)
+            .join(', ')}`,
+      ),
+    );
+    if (dexSummaryLines.length > 0) {
+      collectedFiles.push({
+        path: `${data.apkPath}::DEX_CLASSES_SUMMARY.txt`,
+        content: formatNumberedContent(dexSummaryLines.join('\n'), 8000),
+      });
+    }
+    const sampleStrings = data.dexFiles.flatMap((d) => d.strings).slice(0, 200);
+    if (sampleStrings.length > 0) {
+      collectedFiles.push({
+        path: `${data.apkPath}::DEX_STRINGS_SAMPLE.txt`,
+        content: formatNumberedContent(sampleStrings.join('\n'), 5000),
+      });
+    }
+  } else {
+    // Gather real files under targetRelPath (bounded to 12 text files)
+    async function gather(relPath: string, depth: number) {
+      if (depth > 3 || collectedFiles.length >= 12) return;
+      try {
+        const dir = await listDirectory(relPath);
+        for (const e of dir.entries) {
+          if (collectedFiles.length >= 12) break;
+          if (e.isDirectory) {
+            await gather(e.path, depth + 1);
+          } else if (e.mimeCategory === 'code' || e.mimeCategory === 'text') {
+            try {
+              const f = await readTextFile(e.path);
+              if (!f.isBinary) {
+                collectedFiles.push({ path: f.path, content: formatNumberedContent(f.content, 6000) });
+              }
+            } catch {
+              // skip unreadable
             }
-          } catch {
-            // skip unreadable
           }
         }
+      } catch {
+        const f = await readTextFile(relPath);
+        if (!f.isBinary) collectedFiles.push({ path: f.path, content: formatNumberedContent(f.content, 12000) });
       }
-    } catch {
-      const f = await readTextFile(relPath);
-      if (!f.isBinary) collectedFiles.push({ path: f.path, content: formatNumberedContent(f.content, 12000) });
     }
+    await gather(targetRelPath, 0);
   }
-  await gather(targetRelPath, 0);
 
   if (collectedFiles.length === 0) {
-    throw new Error(`No readable source/text files found under "${targetRelPath}".`);
+    throw new Error(`No readable source/text files or APK artifacts found under "${targetRelPath}".`);
   }
 
   const fileContext = collectedFiles.map((f) => `--- FILE: ${f.path} ---\n${f.content}`).join('\n\n');
@@ -1027,7 +1589,7 @@ export async function runStructuredProjectAudit(targetRelPath: string): Promise<
     response = await generateWithTransientRetry(() =>
       ai.models.generateContent({
         model,
-        contents: `Audit the following real workspace files (with 1-based line numbers) for bugs, security issues, performance bottlenecks, error handling gaps, and code quality issues. Report ONLY evidence-supported findings referencing actual lines or symbols present in the files.\n\n${fileContext}`,
+        contents: `Audit the following real workspace files or decoded APK structures (with 1-based line numbers) for bugs, security issues (e.g. exported components, debuggable flags, dangerous permissions, hardcoded secrets, injection), performance bottlenecks, error handling gaps, and code quality issues. Report ONLY evidence-supported findings referencing actual lines or symbols present in the files.\n\n${fileContext}`,
         config: {
           responseMimeType: 'application/json',
           responseSchema: {
@@ -1061,7 +1623,12 @@ export async function runStructuredProjectAudit(targetRelPath: string): Promise<
     throw new Error(formatGeminiApiError(err, model));
   }
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+  const rawJson = (response.text ?? '{}')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const parsed = JSON.parse(rawJson || '{}') as {
     summary?: string;
     findings?: Omit<AuditFinding, 'id'>[];
   };
@@ -1071,7 +1638,7 @@ export async function runStructuredProjectAudit(targetRelPath: string): Promise<
     targetPath: targetRelPath,
     createdAt: new Date().toISOString(),
     modelUsed: model,
-    summary: parsed.summary || `Audited ${collectedFiles.length} file(s) under ${targetRelPath}.`,
+    summary: parsed.summary || `Audited ${collectedFiles.length} artifact(s) under ${targetRelPath}.`,
     findings: (parsed.findings ?? []).map((f, idx) => ({
       ...f,
       id: `finding_${idx + 1}_${crypto.randomBytes(2).toString('hex')}`,

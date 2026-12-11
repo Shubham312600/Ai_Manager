@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { MAX_APK_SIZE_BYTES } from '../utils/streamingZip';
 import {
   KeyRound,
+  Sparkles,
   Upload,
 } from 'lucide-react';
 import type { ApkAnalysisReport } from '../types/workstation';
@@ -11,6 +12,7 @@ import { ApkExplorerLiveView } from './ApkExplorerLiveView';
 interface ApkStudioViewProps {
   mode: 'workshop' | 'explorer';
   initialApkPath: string | null;
+  onActiveApkChange?: (path: string | null) => void;
   onModeSwitch: (mode: 'workshop' | 'explorer') => void;
   onOpenInHex: (path: string) => void;
   onAskAiAboutTrace: (prompt: string) => void;
@@ -21,6 +23,7 @@ interface ApkStudioViewProps {
 export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
   mode,
   initialApkPath,
+  onActiveApkChange,
   onModeSwitch,
   onOpenInHex,
   onAskAiAboutTrace,
@@ -30,6 +33,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
   const [apkList, setApkList] = useState<{ path: string; name: string; size: number; modifiedAt: string }[]>([]);
   const [report, setReport] = useState<ApkAnalysisReport | null>(null);
   const [loading, setLoading] = useState(false);
+  const [repackaging, setRepackaging] = useState(false);
 
   // Workshop sub-tabs
   const [workshopTab, setWorkshopTab] = useState<'overview' | 'manifest' | 'dex' | 'resources' | 'repackage'>('overview');
@@ -70,6 +74,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
       try {
         const res = await api.analyzeApk(apkPath);
         setReport(res.report);
+        onActiveApkChange?.(res.report.originalPath);
         const firstClass = res.report.dexFiles[0]?.classes[0]?.className ?? null;
         setSelectedDexClass(firstClass);
       } catch (err) {
@@ -78,7 +83,7 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
         setLoading(false);
       }
     },
-    [onNotify],
+    [onActiveApkChange, onNotify],
   );
 
   useEffect(() => {
@@ -110,6 +115,8 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
         }
       });
       setReport(res.report);
+      onActiveApkChange?.(res.report.originalPath);
+      setSelectedDexClass(res.report.dexFiles[0]?.classes[0]?.className ?? null);
       await loadApks();
       onWorkspaceMutated?.();
       onNotify(`Imported and analyzed ${file.name} (${formatBytes(file.size)})`);
@@ -123,12 +130,19 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
 
   const handleRepackage = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!report) return;
+    if (!report || repackaging) return;
+    if (!modEntryPath.trim()) {
+      onNotify('Enter a target entry path inside the APK (e.g. assets/config.json or AndroidManifest.xml).', 'error');
+      return;
+    }
+    setRepackaging(true);
     try {
       const res = await api.repackageApk(
         report.id,
         [{ entryPath: modEntryPath.trim(), content: modEntryContent }],
         signerAlias.trim() || 'aimanager-dev-key',
+        undefined,
+        report.originalPath,
       );
       setRepackageResult(res);
       await loadApks();
@@ -136,6 +150,8 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
       onNotify(`Rebuilt signed working copy at ${res.outputPath}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Repackaging failed', 'error');
+    } finally {
+      setRepackaging(false);
     }
   };
 
@@ -299,13 +315,28 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              onClick={() => onOpenInHex(report.originalPath)}
-              className="text-xs font-mono text-cyan-400 hover:underline"
-            >
-              Inspect Raw APK Bytes in Hex Editor
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  onActiveApkChange?.(report.originalPath);
+                  onAskAiAboutTrace(
+                    `Reverse engineer APK "${report.originalPath}" (package ${report.manifest.packageName}, v${report.manifest.versionName}). Inspect its decoded AndroidManifest.xml, permissions, exported components, layouts, ARSC resources, and DEX classes, and report architecture & security findings.`,
+                  );
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 border border-cyan-500/40 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/25"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Reverse Engineer with AI
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenInHex(report.originalPath)}
+                className="text-xs font-mono text-cyan-400 hover:underline"
+              >
+                Inspect Raw APK Bytes in Hex Editor
+              </button>
+            </div>
           </div>
 
           {/* Tab: Overview */}
@@ -535,9 +566,10 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
                 </div>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-xs hover:bg-cyan-400"
+                  disabled={repackaging || !modEntryPath.trim()}
+                  className="px-4 py-2 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-xs hover:bg-cyan-400 disabled:opacity-50"
                 >
-                  Rebuild &amp; Sign Working Copy
+                  {repackaging ? 'Rebuilding & Signing...' : 'Rebuild & Sign Working Copy'}
                 </button>
               </form>
 

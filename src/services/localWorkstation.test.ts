@@ -17,7 +17,7 @@ test('localWorkstation starts cleanly empty with zero dummy projects or APKs', (
   );
 });
 
-test('localWorkstation supports file CRUD, recycle bin, checkpoints, archives, JS execution, and Live Preview', () => {
+test('localWorkstation supports file CRUD, recycle bin, checkpoints, archives, JS execution, and Live Preview', async () => {
   resetLocalWorkstationForTests();
   localWorkstation.createEntry('projects', 'my-app', 'folder');
   localWorkstation.createEntry('projects/my-app', 'index.html', 'file', '<link rel="stylesheet" href="./app.css"><script src="./app.js"></script>');
@@ -48,11 +48,11 @@ test('localWorkstation supports file CRUD, recycle bin, checkpoints, archives, J
   assert.equal(localWorkstation.readFile('projects/my-app/app.js').content, 'console.log("hello", 2 + 2);');
 
   // Archive create + inspect + extract
-  const archive = localWorkstation.createArchive(['projects/my-app'], 'archives/backup.zip');
+  const archive = await localWorkstation.createArchive(['projects/my-app'], 'archives/backup.zip');
   assert.equal(archive.fileCount, 3);
-  const inspected = localWorkstation.inspectArchive('archives/backup.zip');
+  const inspected = await localWorkstation.inspectArchive('archives/backup.zip');
   assert.equal(inspected.entryCount, 3);
-  const extracted = localWorkstation.extractArchive('archives/backup.zip', 'projects/restored');
+  const extracted = await localWorkstation.extractArchive('archives/backup.zip', 'projects/restored');
   assert.equal(extracted.extractedFiles, 3);
 
   // Delete to recycle bin + restore

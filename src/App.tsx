@@ -33,13 +33,20 @@ import type {
   StorageBreakdown,
   UserBookmark,
 } from './types/workstation';
-import { api, getWorkstationMode, isBackendUnavailableError } from './services/api';
+import {
+  api,
+  getWorkstationMode,
+  isBackendUnavailableError,
+  setCloudSyncUserId,
+  syncCloudWorkspaceOnSignIn,
+} from './services/api';
 import {
   completePendingRedirectSignIn,
   connectGoogleDrive,
   deleteCloudBookmark,
   disconnectGoogleDrive,
   fetchCloudBookmarks,
+  fetchUserProfile,
   getDriveAccessToken,
   registerWithEmailAccount,
   saveCloudAuditSummary,
@@ -215,19 +222,82 @@ export default function App() {
     const unsub = subscribeAuth((authUser) => {
       setUser(authUser);
       if (!authUser) {
+        setCloudSyncUserId(null);
         setDriveToken(null);
-      } else {
-        void fetchCloudBookmarks(authUser.uid)
-          .then((cloudBms) => {
-            if (cloudBms.length > 0) setBookmarks(cloudBms);
-          })
-          .catch(() => {
-            // Keep local bookmarks if Firestore read fails
-          });
+        try {
+          const localSaved = localStorage.getItem(LOCAL_BOOKMARKS_KEY);
+          if (localSaved) {
+            const parsed = JSON.parse(localSaved) as UserBookmark[];
+            setBookmarks(parsed.filter((b) => !LEGACY_DUMMY_BOOKMARK_IDS.has(b.id)));
+          }
+        } catch {
+          // ignore
+        }
+        return;
       }
+
+      setCloudSyncUserId(authUser.uid);
+
+      // Restore user preferences from Firestore without overwriting them
+      void fetchUserProfile(authUser.uid)
+        .then((profile) => {
+          if (!profile) return;
+          if (typeof profile.dualPaneDefault === 'boolean') {
+            setDualPaneDefault(profile.dualPaneDefault);
+          }
+          if (profile.activeModel) {
+            setOverview((prev) => (prev ? { ...prev, activeModel: profile.activeModel } : prev));
+            void api.setGeminiModel(profile.activeModel).catch(() => {});
+          }
+        })
+        .catch(() => {});
+
+      // Sync cloud workspace files & APK records bidirectionally, then refresh workspace overview
+      void syncCloudWorkspaceOnSignIn(authUser.uid)
+        .then((syncRes) => {
+          void refreshOverview();
+          const totalRestored = syncRes.restoredFiles + syncRes.restoredApks;
+          if (totalRestored > 0) {
+            notify(
+              `Synced ${syncRes.restoredFiles} file(s) and ${syncRes.restoredApks} APK record(s) from your account`,
+            );
+          }
+        })
+        .catch(() => {
+          void refreshOverview();
+        });
+
+      // Merge cloud bookmarks with any guest local bookmarks so nothing is lost on sign-in
+      void fetchCloudBookmarks(authUser.uid)
+        .then((cloudBms) => {
+          setBookmarks((prevLocal) => {
+            const byPath = new Map<string, UserBookmark>();
+            for (const bm of cloudBms) byPath.set(bm.path, bm);
+            const missingInCloud: UserBookmark[] = [];
+            for (const localBm of prevLocal) {
+              if (!byPath.has(localBm.path)) {
+                byPath.set(localBm.path, localBm);
+                missingInCloud.push(localBm);
+              }
+            }
+            for (const bm of missingInCloud) {
+              void saveCloudBookmark(authUser.uid, bm).catch(() => {});
+            }
+            const merged = Array.from(byPath.values());
+            try {
+              localStorage.setItem(LOCAL_BOOKMARKS_KEY, JSON.stringify(merged));
+            } catch {
+              // ignore
+            }
+            return merged;
+          });
+        })
+        .catch(() => {
+          // Keep local bookmarks if Firestore read fails
+        });
     });
     return unsub;
-  }, [refreshOverview]);
+  }, [notify, refreshOverview]);
 
   useEffect(() => {
     applyTheme(themePreference);
@@ -307,7 +377,7 @@ export default function App() {
   const handleAddBookmark = useCallback(
     (label: string, path: string, kind: 'folder' | 'file' | 'apk') => {
       const bm: UserBookmark = {
-        id: `bm_${Date.now()}`,
+        id: `bm_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
         label,
         path,
         kind,
@@ -583,7 +653,7 @@ export default function App() {
 
           {/* Zone 2: Active Workspace Context */}
           <div className="hidden md:flex items-center gap-2 text-xs font-mono text-slate-400 min-w-0 truncate">
-            <span className="truncate">{activeFile || activeProject || 'workspace'}</span>
+            <span className="truncate">{activeFile || activeApkPath || activeProject || 'workspace'}</span>
           </div>
 
           {/* Zone 3: Theme Switcher, Primary Action & Account */}
@@ -672,6 +742,7 @@ export default function App() {
             <ApkStudioView
               mode={destination === 'apk-explorer' ? 'explorer' : 'workshop'}
               initialApkPath={activeApkPath}
+              onActiveApkChange={setActiveApkPath}
               onModeSwitch={(m) => navigate(m === 'explorer' ? 'apk-explorer' : 'apk-workshop')}
               onOpenInHex={(p) => handleOpenInCodeStudio(p, 'hex')}
               onAskAiAboutTrace={handleAskAi}
@@ -684,8 +755,11 @@ export default function App() {
             <AiAgentView
               userId={user?.uid ?? null}
               initialPrompt={aiInitialPrompt}
+              onConsumeInitialPrompt={() => setAiInitialPrompt(null)}
               activeFile={activeFile}
               activeProject={activeProject}
+              activeApk={activeApkPath}
+              availableApks={overview?.stats?.apks?.map((a) => a.path) ?? []}
               backendOffline={backendOffline}
               onOpenSettings={() => navigate('settings')}
               onPatchApplied={() => void refreshOverview()}

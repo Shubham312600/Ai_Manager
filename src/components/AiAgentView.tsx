@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bug,
@@ -34,8 +34,11 @@ import {
 interface AiAgentViewProps {
   userId?: string | null;
   initialPrompt: string | null;
+  onConsumeInitialPrompt?: () => void;
   activeFile: string | null;
   activeProject: string;
+  activeApk?: string | null;
+  availableApks?: string[];
   backendOffline?: boolean;
   onOpenSettings?: () => void;
   onPatchApplied: () => void;
@@ -51,19 +54,27 @@ const AGENT_TOOL_LIST = [
   'search_files · Project-wide symbol & text search',
   'propose_patch · Stage diff with SHA-256 conflict hash',
   'compare_files · Unified diff between two files',
-  'create_checkpoint / list_checkpoints · Safe snapshots',
+  'create_checkpoint · Safe pre-change snapshot',
+  'list_checkpoints · List recoverable snapshots',
   'run_code · Execute scripts (.js, .ts, .py, .sh, C/C++)',
   'run_terminal · Allowlisted build & test commands',
   'inspect_build_capabilities · Real host toolchain probe',
-  'list_apks / inspect_apk · Decode AXML, ARSC & DEX/Smali',
+  'list_apks · List disk, local & cloud-synced APKs',
+  'inspect_apk · Decode AXML manifest, ARSC, layouts & DEX',
+  'read_apk_entry · Read internal APK XML, assets, JSON & hex',
+  'inspect_apk_dex_class · Reconstruct DEX Smali & pseudo-Java',
+  'search_apk · Search DEX classes, strings, ARSC & XML in APK',
   'trace_apk_element · Tap-to-Code UI handler evidence',
 ];
 
 export const AiAgentView: React.FC<AiAgentViewProps> = ({
   userId = null,
   initialPrompt,
+  onConsumeInitialPrompt,
   activeFile,
   activeProject,
+  activeApk = null,
+  availableApks = [],
   backendOffline = false,
   onOpenSettings,
   onPatchApplied,
@@ -78,6 +89,14 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
   const [messages, setMessages] = useState<AgentMessage[]>(() => loadLocalChatHistory(userId));
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages.length, sending]);
 
   const appendPersistedMessage = useCallback(
     (msg: AgentMessage) => {
@@ -133,7 +152,8 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
   const [patches, setPatches] = useState<StagedPatch[]>([]);
   const [selectedPatchId, setSelectedPatchId] = useState<string | null>(null);
 
-  const [auditTarget, setAuditTarget] = useState(activeProject || '');
+  const resolvedActiveApk = activeApk || availableApks[0] || null;
+  const [auditTarget, setAuditTarget] = useState(activeProject || resolvedActiveApk || 'projects');
   const [auditing, setAuditing] = useState(false);
   const [audits, setAudits] = useState<ProjectAuditReport[]>([]);
 
@@ -172,21 +192,23 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
   );
 
   const loadPatchesAndAudits = useCallback(async () => {
-    if (backendOffline) return;
     try {
-      const [pRes, aRes] = await Promise.all([api.listPatches(), api.listAudits()]);
+      const pRes = await api.listPatches();
       setPatches(pRes.patches);
-      if (!selectedPatchId && pRes.patches[0]) setSelectedPatchId(pRes.patches[0].id);
-      setAudits(aRes.audits);
+      setSelectedPatchId((prev) => prev ?? pRes.patches[0]?.id ?? null);
+      if (!backendOffline) {
+        const aRes = await api.listAudits();
+        setAudits(aRes.audits);
+      }
     } catch {
       // ignore initial
     }
-  }, [backendOffline, selectedPatchId]);
+  }, [backendOffline]);
 
   useEffect(() => {
+    void loadPatchesAndAudits();
     if (!backendOffline) {
       void checkModel(undefined, true);
-      void loadPatchesAndAudits();
       void loadProjectIndex(activeProject || 'projects', false);
     }
   }, [backendOffline, activeProject, checkModel, loadPatchesAndAudits, loadProjectIndex]);
@@ -195,14 +217,17 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
     if (initialPrompt) {
       setInput(initialPrompt);
       setSubTab('agent');
+      onConsumeInitialPrompt?.();
     }
-  }, [initialPrompt]);
+  }, [initialPrompt, onConsumeInitialPrompt]);
 
   useEffect(() => {
     if (activeProject) {
       setAuditTarget(activeProject);
+    } else if (resolvedActiveApk) {
+      setAuditTarget(resolvedActiveApk);
     }
-  }, [activeProject]);
+  }, [activeProject, resolvedActiveApk]);
 
   useEffect(() => {
     if (activeFile && /\.(js|ts|py|sh|c|cpp)$/i.test(activeFile)) {
@@ -231,7 +256,22 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
       content: promptText,
       timestamp: new Date().toISOString(),
     };
-    const history = messages.slice(-20).map((m) => ({ role: m.role, content: m.content }));
+    const history = messages
+      .filter((m) => !m.error && m.content.trim().length > 0)
+      .slice(-20)
+      .map((m) => {
+        if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+          const toolNotes = m.toolCalls
+            .slice(0, 6)
+            .map((tc) => `${tc.toolName}: ${tc.summary}`)
+            .join('; ');
+          return {
+            role: m.role,
+            content: `[Executed tools: ${toolNotes}]\n${m.content}`,
+          };
+        }
+        return { role: m.role, content: m.content };
+      });
     appendPersistedMessage(userMsg);
     setInput('');
     setSending(true);
@@ -240,6 +280,8 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
       const res = await api.chatWithAgent(promptText, history, {
         activeFile: activeFile ?? undefined,
         activeProject,
+        activeApk: resolvedActiveApk ?? undefined,
+        availableApks,
       });
       const assistantMsg: AgentMessage = {
         id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -491,12 +533,28 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                 </button>
               )}
             </div>
-            <div className="flex-1 p-5 space-y-4 overflow-y-auto max-h-[540px]">
+            <div ref={chatScrollRef} className="flex-1 p-5 space-y-4 overflow-y-auto max-h-[540px]">
               {messages.length === 0 ? (
-                <div className="space-y-2 py-4">
+                <div className="space-y-3 py-4">
                   <p className="text-sm text-slate-300">
-                    Enter an engineering task below. The agent inspects your real workspace files, stages conflict-checked diffs for manual approval, runs sandboxed verification, and reports actual tool output.
+                    Enter an engineering or APK reverse-engineering task below. The agent inspects real workspace files and decoded APKs (AXML manifest, ARSC resources, layouts, DEX Smali/pseudo-Java), stages conflict-checked diffs for manual approval, runs sandboxed verification, and remembers context across turns.
                   </p>
+                  {resolvedActiveApk && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setInput(
+                            `Reverse engineer ${resolvedActiveApk}: inspect the decoded AndroidManifest.xml, permissions, exported components, layouts, and DEX classes, and summarize architecture and security findings.`,
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/12 border border-cyan-500/35 text-xs font-medium text-cyan-300 hover:bg-cyan-500/20"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        Reverse Engineer {resolvedActiveApk.split('/').pop()}
+                      </button>
+                    </div>
+                  )}
                 </div>
               ) : (
                 messages.map((m) => (
@@ -657,7 +715,9 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             <div className="bg-panel border border-slate-800 rounded-xl p-4 space-y-2.5 text-xs">
               <div className="flex items-center gap-2">
                 <Wrench className="w-4 h-4 text-cyan-400" />
-                <h2 className="text-sm font-semibold text-slate-100">Workstation Tool Registry (14)</h2>
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Workstation Tool Registry ({AGENT_TOOL_LIST.length})
+                </h2>
               </div>
               <ul className="space-y-1 font-mono text-[11px] text-slate-300">
                 {AGENT_TOOL_LIST.map((item) => (
@@ -670,6 +730,10 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                 </p>
                 <p>
                   Active Project: <span className="font-mono text-slate-200">{activeProject || 'None'}</span>
+                </p>
+                <p>
+                  Active APK:{' '}
+                  <span className="font-mono text-cyan-300">{resolvedActiveApk ?? 'None loaded'}</span>
                 </p>
               </div>
             </div>
@@ -816,23 +880,33 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
           <form onSubmit={handleRunAudit} className="bg-panel border border-slate-800 rounded-xl p-4 flex flex-wrap items-end gap-3">
             <div className="flex-1 min-w-[240px] space-y-1">
               <label htmlFor="audit-target" className="text-xs text-slate-400 block">
-                Workspace Folder or File to Audit
+                Workspace Folder, File, or APK Path to Audit
               </label>
               <input
                 id="audit-target"
                 type="text"
                 value={auditTarget}
                 onChange={(e) => setAuditTarget(e.target.value)}
+                placeholder="projects/my-app or apks/app.apk"
                 className="w-full px-3 py-2 rounded-lg bg-canvas border border-slate-700 font-mono text-xs text-slate-100"
               />
             </div>
+            {resolvedActiveApk && auditTarget !== resolvedActiveApk && (
+              <button
+                type="button"
+                onClick={() => setAuditTarget(resolvedActiveApk)}
+                className="px-3 py-2 rounded-lg bg-elevated border border-slate-700 text-xs font-mono text-cyan-300 hover:border-cyan-500/50"
+              >
+                Use Active APK
+              </button>
+            )}
             <button
               type="submit"
-              disabled={auditing || backendOffline}
+              disabled={auditing || backendOffline || !auditTarget.trim()}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-xs hover:bg-cyan-400 disabled:opacity-50"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              {auditing ? 'Auditing Real Files...' : 'Run Project Audit'}
+              {auditing ? 'Auditing...' : 'Run Audit'}
             </button>
           </form>
 

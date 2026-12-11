@@ -134,7 +134,7 @@ export function parseAndroidLayoutXml(
 
   // Strip XML comments before tokenizing
   const withoutComments = trimmed.replace(/<!--[\s\S]*?-->/g, '');
-  const tokenRegex = /<\/?[a-zA-Z0-9_.:-]+(?:\s+[^<>]*?)?\/?>|<\?[\s\S]*?\?>/g;
+  const tokenRegex = /<\/?[a-zA-Z0-9_.:-]+(?:\s+(?:"[^"]*"|'[^']*'|[^<>"'])*?)?\/?>|<\?[\s\S]*?\?>/g;
   const tokens = withoutComments.match(tokenRegex) ?? [];
 
   if (tokens.length === 0) {
@@ -272,7 +272,7 @@ export function updateNodeAttributeInXml(
   const targetIndex = Number(numMatch[1]);
   if (!Number.isFinite(targetIndex) || targetIndex < 1) return xml;
 
-  const openTagRegex = /<([a-zA-Z0-9_.:-]+)([^<>]*?)(\/?)>/g;
+  const openTagRegex = /<([a-zA-Z0-9_.:-]+)((?:"[^"]*"|'[^']*'|[^<>"'])*?)(\/?)>/g;
   let count = 0;
   return xml.replace(openTagRegex, (fullMatch, tagName: string, rawAttrs: string, selfClose: string) => {
     count += 1;
@@ -395,13 +395,15 @@ export function findNodeLineInXml(xml: string, nodeId: string): number | null {
   const numMatch = nodeId.match(/^node_(\d+)$/);
   if (!numMatch) return null;
   const targetIndex = Number(numMatch[1]);
+  // Blank out XML comments while preserving newline positions so line numbers stay exact
+  const masked = xml.replace(/<!--[\s\S]*?-->/g, (comment) => comment.replace(/[^\n]/g, ' '));
   const openTagRegex = /<[a-zA-Z0-9_.:-]+/g;
   let count = 0;
   let match: RegExpExecArray | null;
-  while ((match = openTagRegex.exec(xml)) !== null) {
+  while ((match = openTagRegex.exec(masked)) !== null) {
     count += 1;
     if (count === targetIndex) {
-      return xml.slice(0, match.index).split('\n').length;
+      return masked.slice(0, match.index).split('\n').length;
     }
   }
   return null;

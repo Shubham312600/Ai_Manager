@@ -282,7 +282,7 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
       } else if (pendingDriveAction.type === 'upload') {
         let fileBlob: Blob;
         if (getWorkstationMode() === 'local') {
-          const bytes = localWorkstation.readFileBytes(pendingDriveAction.workspacePath);
+          const bytes = await localWorkstation.readFileBytesAsync(pendingDriveAction.workspacePath);
           const safeCopy = new Uint8Array(bytes.byteLength);
           safeCopy.set(bytes);
           fileBlob = new Blob([safeCopy.buffer], { type: 'application/octet-stream' });
@@ -333,11 +333,25 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
         headers: { Authorization: `Bearer ${driveAccessToken}` },
       });
       if (!res.ok) throw new Error(`Failed to download file (${res.status})`);
-      const text = await res.text();
       const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const targetPath = `projects/drive_imports/${safeName}${isGoogleDoc && !safeName.endsWith('.txt') ? '.txt' : ''}`;
-      await api.writeFile(targetPath, text);
-      onNotify(`Imported "${file.name}" into workspace at ${targetPath}`);
+      const isTextLike =
+        isGoogleDoc ||
+        /^text\//i.test(file.mimeType) ||
+        /(json|xml|javascript|typescript|svg|x-sh|x-python)/i.test(file.mimeType) ||
+        /\.(txt|md|json|xml|js|ts|tsx|jsx|css|html?|py|sh|ya?ml|toml|gradle|kt|java|c|cpp|h|rs|go|smali)$/i.test(safeName);
+
+      if (isTextLike) {
+        const text = await res.text();
+        const targetPath = `projects/drive_imports/${safeName}${isGoogleDoc && !safeName.endsWith('.txt') ? '.txt' : ''}`;
+        await api.writeFile(targetPath, text);
+        onNotify(`Imported "${file.name}" into workspace at ${targetPath}`);
+      } else {
+        const blob = await res.blob();
+        const destDir = /\.(apk|apks|xapk)$/i.test(safeName) ? 'apks' : 'projects/drive_imports';
+        const uploadFileObj = new File([blob], safeName, { type: file.mimeType || 'application/octet-stream' });
+        const uploaded = await api.uploadFile(uploadFileObj, destDir);
+        onNotify(`Imported binary "${file.name}" into workspace at ${uploaded.path}`);
+      }
       onWorkspaceMutated();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Drive import failed', 'error');
@@ -555,7 +569,7 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
                     </div>
                   )}
                 </div>
-                {inspection && inspection.archivePath.toLowerCase().endsWith('.apk') && (
+                {inspection && /\.(apk|apks|xapk)$/i.test(inspection.archivePath) && (
                   <button
                     type="button"
                     onClick={() => onOpenInApk(inspection.archivePath)}

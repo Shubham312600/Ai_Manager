@@ -84,6 +84,23 @@ export async function deleteLargeBlob(pathKey: string): Promise<void> {
   });
 }
 
+export async function copyLargeBlob(sourceKey: string, targetKey: string): Promise<boolean> {
+  const blob = await getLargeBlob(sourceKey);
+  if (!blob) return false;
+  await storeLargeBlob(targetKey, blob);
+  return true;
+}
+
+export async function moveLargeBlob(sourceKey: string, targetKey: string): Promise<boolean> {
+  if (sourceKey === targetKey) return true;
+  const copied = await copyLargeBlob(sourceKey, targetKey);
+  if (copied) {
+    await deleteLargeBlob(sourceKey);
+  }
+  return copied;
+}
+
 export function clearMemoryBlobCache(): void {
   memoryBlobCache.clear();
 }
+

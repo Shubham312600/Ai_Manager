@@ -585,17 +585,24 @@ export function parseDexBinary(dexName: string, buf: Buffer): ApkAnalysisReport[
   }
   const version = magic.slice(4, 7);
   const fileSize = buf.readUInt32LE(32);
-  const stringIdsSize = Math.min(buf.readUInt32LE(56), 5000);
+  const rawStringIdsSize = buf.readUInt32LE(56);
+  const rawTypeIdsSize = buf.readUInt32LE(64);
+  const rawProtoIdsSize = buf.readUInt32LE(72);
+  const rawFieldIdsSize = buf.readUInt32LE(80);
+  const rawMethodIdsSize = buf.readUInt32LE(88);
+  const rawClassDefsSize = buf.readUInt32LE(96);
+
+  const stringIdsSize = Math.min(rawStringIdsSize, 65536);
   const stringIdsOff = buf.readUInt32LE(60);
-  const typeIdsSize = Math.min(buf.readUInt32LE(64), 3000);
+  const typeIdsSize = Math.min(rawTypeIdsSize, 65536);
   const typeIdsOff = buf.readUInt32LE(68);
-  const protoIdsSize = Math.min(buf.readUInt32LE(72), 3000);
+  const protoIdsSize = Math.min(rawProtoIdsSize, 65536);
   const protoIdsOff = buf.readUInt32LE(76);
-  const fieldIdsSize = Math.min(buf.readUInt32LE(80), 3000);
+  const fieldIdsSize = Math.min(rawFieldIdsSize, 65536);
   const fieldIdsOff = buf.readUInt32LE(84);
-  const methodIdsSize = Math.min(buf.readUInt32LE(88), 5000);
+  const methodIdsSize = Math.min(rawMethodIdsSize, 65536);
   const methodIdsOff = buf.readUInt32LE(92);
-  const classDefsSize = Math.min(buf.readUInt32LE(96), 500);
+  const classDefsSize = Math.min(rawClassDefsSize, 1500);
   const classDefsOff = buf.readUInt32LE(100);
 
   // Read string table
@@ -734,11 +741,11 @@ export function parseDexBinary(dexName: string, buf: Buffer): ApkAnalysisReport[
     name: dexName,
     version,
     fileSize,
-    stringCount: strings.length,
-    typeCount: types.length,
-    methodCount: methodIdsSize,
-    classCount: classes.length,
-    strings: strings.slice(0, 250),
+    stringCount: rawStringIdsSize,
+    typeCount: rawTypeIdsSize,
+    methodCount: rawMethodIdsSize,
+    classCount: rawClassDefsSize,
+    strings: strings.slice(0, 400),
     classes,
   };
 }
@@ -842,15 +849,15 @@ function parseManifestInfo(decodedXml: string, sourceKind: 'decoded-axml' | 'pla
   const verCodeMatch = decodedXml.match(/versionCode="([^"]+)"/);
   const minSdkMatch = decodedXml.match(/minSdkVersion="([^"]+)"/);
   const targetSdkMatch = decodedXml.match(/targetSdkVersion="([^"]+)"/);
-  const labelMatch = decodedXml.match(/<application[\s\S]*?label="([^"]+)"/);
+  const labelMatch = decodedXml.match(/<application\b[^>]*?(?:android:)?label="([^"]+)"/);
   const debuggable = /debuggable="true"/.test(decodedXml);
 
   const permissions = Array.from(decodedXml.matchAll(/<uses-permission[^>]*name="([^"]+)"/g)).map((m) => m[1]);
   const activities: { name: string; exported: boolean; isLauncher: boolean }[] = [];
-  const activityBlocks = decodedXml.matchAll(/<activity([\s\S]*?)>([\s\S]*?)<\/activity>/g);
+  const activityBlocks = decodedXml.matchAll(/<activity\b([^>]*?)(?:\/>|>([\s\S]*?)<\/activity>)/g);
   for (const m of activityBlocks) {
-    const attrPart = m[1];
-    const bodyPart = m[2];
+    const attrPart = m[1] ?? '';
+    const bodyPart = m[2] ?? '';
     const name = attrPart.match(/name="([^"]+)"/)?.[1] ?? 'UnknownActivity';
     const exported = /exported="true"/.test(attrPart);
     const isLauncher = bodyPart.includes('android.intent.category.LAUNCHER');
@@ -1141,6 +1148,25 @@ export function getCachedApkReport(apkId: string): ApkAnalysisReport | undefined
   return analyzedApks.get(apkId);
 }
 
+export async function ensureApkReportLoaded(apkId: string, apkPath?: string): Promise<ApkAnalysisReport> {
+  const cached = apkId ? analyzedApks.get(apkId) : undefined;
+  if (cached) return cached;
+  if (apkPath) {
+    return analyzeApkFile(apkPath);
+  }
+  // Scan workspace APKs if server cache was cold after restart
+  const workspaceApks = await listWorkspaceApks();
+  for (const candidate of workspaceApks.slice(0, 12)) {
+    try {
+      const report = await analyzeApkFile(candidate.path);
+      if (report.id === apkId) return report;
+    } catch {
+      // skip invalid archive
+    }
+  }
+  throw new Error(`APK analysis not loaded for ID "${apkId}". Inspect the APK first or pass apkPath.`);
+}
+
 export async function readApkEntryContent(
   relativeApkPath: string,
   entryPath: string,
@@ -1387,6 +1413,16 @@ export function traceLayoutElementToCode(apkId: string, layoutFile: string, node
   };
 }
 
+export async function traceLayoutElementToCodeAsync(
+  apkId: string,
+  layoutFile: string,
+  nodeId: string,
+  apkPath?: string,
+): Promise<TapToCodeTrace> {
+  const report = await ensureApkReportLoaded(apkId, apkPath);
+  return traceLayoutElementToCode(report.id, layoutFile, nodeId);
+}
+
 // ============================================================================
 // 7. WORKING-COPY APK REPACKAGE & DEV SIGNING
 // ============================================================================
@@ -1395,6 +1431,7 @@ export async function repackageAndSignApk(
   modifications: { entryPath: string; content: string; encoding?: 'utf8' | 'axml' }[],
   signerAlias = 'aimanager-dev-key',
   resourceOverrides?: Record<string, string>,
+  apkPath?: string,
 ): Promise<{
   outputPath: string;
   sha256: string;
@@ -1404,8 +1441,7 @@ export async function repackageAndSignApk(
   compiledEntries: string[];
   warnings: string[];
 }> {
-  const report = analyzedApks.get(apkId);
-  if (!report) throw new Error('APK not loaded');
+  const report = await ensureApkReportLoaded(apkId, apkPath);
   const originalAbs = resolveSafePath(report.originalPath);
   const stat = await fs.stat(originalAbs);
   if (stat.size > 256 * 1024 * 1024) {

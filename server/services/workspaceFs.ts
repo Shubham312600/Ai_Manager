@@ -227,7 +227,11 @@ export async function getFileProperties(relativePath: string): Promise<FilePrope
   let lineCount: number | undefined;
   let isBinary = false;
 
-  if (!isDirectory && stat.size <= 50 * 1024 * 1024) {
+  if (!isDirectory && stat.size > 50 * 1024 * 1024) {
+    sha256 = 'Skipped (>50 MB)';
+    md5 = 'Skipped (>50 MB)';
+    isBinary = true;
+  } else if (!isDirectory) {
     const buf = await fs.readFile(abs);
     sha256 = crypto.createHash('sha256').update(buf).digest('hex');
     md5 = crypto.createHash('md5').update(buf).digest('hex');
@@ -257,12 +261,33 @@ export async function getFileProperties(relativePath: string): Promise<FilePrope
   };
 }
 
+const PROTECTED_ROOT_DIRS = new Set([
+  'projects',
+  'apks',
+  'archives',
+  'working_copies',
+  'checkpoints',
+  'recycle_bin',
+]);
+
+async function pathExists(absPath: string): Promise<boolean> {
+  try {
+    await fs.lstat(absPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function createEntry(parentRelPath: string, name: string, type: 'file' | 'folder', content = ''): Promise<string> {
   if (!name || name.includes('/') || name.includes('\\') || name === '.' || name === '..') {
     throw new Error('Invalid entry name');
   }
   const targetRel = parentRelPath === '/' || !parentRelPath ? name : `${parentRelPath}/${name}`;
   const abs = resolveSafePath(targetRel);
+  if (await pathExists(abs)) {
+    throw new Error(`An entry named "${name}" already exists here.`);
+  }
   if (type === 'folder') {
     await fs.mkdir(abs, { recursive: true });
   } else {
@@ -278,8 +303,15 @@ export async function renameEntry(relativePath: string, newName: string): Promis
   }
   const absOld = resolveSafePath(relativePath);
   if (absOld === WORKSPACE_ROOT) throw new Error('Cannot rename workspace root');
+  const relOld = toRelativeWorkspacePath(absOld);
+  if (PROTECTED_ROOT_DIRS.has(relOld)) {
+    throw new Error(`Cannot rename protected workspace directory "${relOld}".`);
+  }
   const absNew = resolveSafePath(toRelativeWorkspacePath(path.join(path.dirname(absOld), newName)));
   if (absOld === absNew) return toRelativeWorkspacePath(absNew);
+  if (await pathExists(absNew)) {
+    throw new Error(`Target "${newName}" already exists.`);
+  }
   await fs.rename(absOld, absNew);
   return toRelativeWorkspacePath(absNew);
 }
@@ -287,6 +319,10 @@ export async function renameEntry(relativePath: string, newName: string): Promis
 export async function copyOrMoveEntry(sourceRel: string, destDirRel: string, mode: 'copy' | 'move'): Promise<string> {
   const absSrc = resolveSafePath(sourceRel);
   if (absSrc === WORKSPACE_ROOT) throw new Error('Cannot copy or move workspace root');
+  const relSrc = toRelativeWorkspacePath(absSrc);
+  if (mode === 'move' && PROTECTED_ROOT_DIRS.has(relSrc)) {
+    throw new Error(`Cannot move protected workspace directory "${relSrc}".`);
+  }
   const absDestDir = resolveSafePath(destDirRel);
   const destStat = await fs.stat(absDestDir);
   if (!destStat.isDirectory()) throw new Error('Destination must be a directory');
@@ -298,6 +334,9 @@ export async function copyOrMoveEntry(sourceRel: string, destDirRel: string, mod
   }
   if (destAbs.startsWith(absSrc + path.sep)) {
     throw new Error('Cannot copy or move a folder into itself');
+  }
+  if (await pathExists(destAbs)) {
+    throw new Error(`Destination "${toRelativeWorkspacePath(destAbs)}" already exists.`);
   }
 
   if (mode === 'move') {
@@ -325,6 +364,10 @@ async function writeRecycleIndex(entries: RecycleBinEntry[]): Promise<void> {
 export async function deleteToRecycleBin(relativePath: string, permanent = false): Promise<{ deleted: boolean; recycleEntry?: RecycleBinEntry }> {
   const abs = resolveSafePath(relativePath);
   if (abs === WORKSPACE_ROOT) throw new Error('Cannot delete workspace root');
+  const rel = toRelativeWorkspacePath(abs);
+  if (PROTECTED_ROOT_DIRS.has(rel)) {
+    throw new Error(`Cannot delete protected workspace directory "${rel}".`);
+  }
   const stat = await fs.stat(abs);
   if (permanent) {
     await fs.rm(abs, { recursive: true, force: true });

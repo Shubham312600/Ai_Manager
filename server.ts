@@ -41,7 +41,7 @@ import {
   listWorkspaceApks,
   readApkEntryContent,
   repackageAndSignApk,
-  traceLayoutElementToCode,
+  traceLayoutElementToCodeAsync,
 } from './server/services/apkEngine.ts';
 import {
   detectHostRuntimes,
@@ -63,7 +63,9 @@ import {
   runGeminiAgentTurn,
   runStructuredProjectAudit,
   setSelectedModel,
+  type AgentActiveContext,
 } from './server/services/geminiAgent.ts';
+import type { CompactApkAiSnapshot } from './src/utils/cloudSyncHelpers.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
@@ -620,7 +622,7 @@ app.post('/api/apk/upload', upload.single('apk'), async (req, res) => {
     if (!req.file || !tmpPath) return res.status(400).json({ error: 'No APK file uploaded' });
     await ensureWorkspaceInitialized();
     const safeName = path.basename(req.file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_');
-    const finalName = /\.(apk|apks|xapk)$/i.test(safeName) ? safeName : `${safeName}.apk`;
+    const finalName = /\.(apk|apks|xapk|zip)$/i.test(safeName) ? safeName : `${safeName}.apk`;
     const destAbs = path.join(APKS_DIR, finalName);
     await moveUploadedFile(tmpPath, destAbs);
     const rel = toRelativeWorkspacePath(destAbs);
@@ -656,10 +658,15 @@ app.get('/api/apk/entry', async (req, res) => {
   }
 });
 
-app.post('/api/apk/trace', (req, res) => {
+app.post('/api/apk/trace', async (req, res) => {
   try {
-    const { apkId, layoutFile, nodeId } = req.body as { apkId?: string; layoutFile?: string; nodeId?: string };
-    const trace = traceLayoutElementToCode(apkId ?? '', layoutFile ?? '', nodeId ?? '');
+    const { apkId, layoutFile, nodeId, apkPath } = req.body as {
+      apkId?: string;
+      layoutFile?: string;
+      nodeId?: string;
+      apkPath?: string;
+    };
+    const trace = await traceLayoutElementToCodeAsync(apkId ?? '', layoutFile ?? '', nodeId ?? '', apkPath);
     res.json({ trace });
   } catch (err) {
     handleApiError(res, err);
@@ -668,17 +675,19 @@ app.post('/api/apk/trace', (req, res) => {
 
 app.post('/api/apk/repackage', async (req, res) => {
   try {
-    const { apkId, modifications, signerAlias, resourceOverrides } = req.body as {
+    const { apkId, modifications, signerAlias, resourceOverrides, apkPath } = req.body as {
       apkId?: string;
       modifications?: { entryPath: string; content: string; encoding?: 'utf8' | 'axml' }[];
       signerAlias?: string;
       resourceOverrides?: Record<string, string>;
+      apkPath?: string;
     };
     const result = await repackageAndSignApk(
       apkId ?? '',
       modifications ?? [],
       signerAlias || 'aimanager-dev-key',
       resourceOverrides,
+      apkPath,
     );
     res.json(result);
   } catch (err) {
@@ -719,7 +728,8 @@ app.post('/api/terminal/run', async (req, res) => {
 
 app.get('/api/build/inspect', async (req, res) => {
   try {
-    const info = await inspectProjectBuildCapabilities(String(req.query.path ?? 'projects/pulse-web-app'));
+    const target = String(req.query.path ?? '').trim() || 'projects';
+    const info = await inspectProjectBuildCapabilities(target);
     res.json(info);
   } catch (err) {
     handleApiError(res, err);
@@ -753,7 +763,7 @@ app.post('/api/gemini/chat', async (req, res) => {
     const { prompt, history, activeContext } = req.body as {
       prompt?: string;
       history?: { role: 'user' | 'assistant'; content: string }[];
-      activeContext?: { activeFile?: string; activeProject?: string; activeApk?: string };
+      activeContext?: AgentActiveContext;
     };
     if (!prompt?.trim()) return res.status(400).json({ error: 'Prompt is required' });
     const result = await runGeminiAgentTurn({ prompt, history, activeContext });
@@ -765,8 +775,12 @@ app.post('/api/gemini/chat', async (req, res) => {
 
 app.post('/api/gemini/audit', async (req, res) => {
   try {
-    const targetPath = String(req.body.targetPath ?? 'projects/pulse-web-app');
-    const report = await runStructuredProjectAudit(targetPath);
+    const { targetPath, apkSnapshot } = req.body as {
+      targetPath?: string;
+      apkSnapshot?: CompactApkAiSnapshot | null;
+    };
+    const resolvedTarget = String(targetPath ?? '').trim() || 'projects';
+    const report = await runStructuredProjectAudit(resolvedTarget, apkSnapshot ?? null);
     res.json({ report });
   } catch (err) {
     handleApiError(res, err, 502);

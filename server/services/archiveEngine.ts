@@ -49,6 +49,12 @@ function parseTarEntries(buf: Buffer): { name: string; data: Uint8Array; isDirec
 
 export async function inspectArchive(relativePath: string): Promise<ArchiveInspection> {
   const abs = resolveSafePath(relativePath);
+  const st = await fs.stat(abs);
+  if (st.size > MAX_UNCOMPRESSED_BYTES) {
+    throw new Error(
+      `Archive exceeds the ${MAX_UNCOMPRESSED_BYTES / (1024 * 1024)} MB Archive Manager inspection limit. Use APK Workshop for large APK files (up to 2 GB).`,
+    );
+  }
   const raw = await fs.readFile(abs);
   const lower = relativePath.toLowerCase();
   const entries: ArchiveEntryInfo[] = [];
@@ -173,6 +179,12 @@ export async function inspectArchive(relativePath: string): Promise<ArchiveInspe
 
 export async function extractArchive(archiveRelPath: string, destDirRelPath: string): Promise<{ destination: string; extractedFiles: number; skippedUnsafe: number }> {
   const absArchive = resolveSafePath(archiveRelPath);
+  const st = await fs.stat(absArchive);
+  if (st.size > MAX_UNCOMPRESSED_BYTES) {
+    throw new Error(
+      `Archive exceeds the ${MAX_UNCOMPRESSED_BYTES / (1024 * 1024)} MB safe extraction limit.`,
+    );
+  }
   const absDest = resolveSafePath(destDirRelPath);
   await fs.mkdir(absDest, { recursive: true });
 
@@ -218,11 +230,20 @@ export async function extractArchive(archiveRelPath: string, destDirRelPath: str
     const decompressed = zlib.gunzipSync(raw, { maxOutputLength: MAX_UNCOMPRESSED_BYTES });
     const innerName = path.basename(archiveRelPath).replace(/\.gz$/i, '') || 'extracted.bin';
     await writeSafeEntry(innerName, new Uint8Array(decompressed), false);
-  } else {
+  } else if (
+    lower.endsWith('.zip') ||
+    lower.endsWith('.apk') ||
+    lower.endsWith('.jar') ||
+    lower.endsWith('.aab') ||
+    lower.endsWith('.apks') ||
+    lower.endsWith('.xapk')
+  ) {
     const unzipped = unzipSync(new Uint8Array(raw));
     for (const [entryPath, data] of Object.entries(unzipped)) {
       await writeSafeEntry(entryPath, data, entryPath.endsWith('/'));
     }
+  } else {
+    throw new Error(`Archive format "${path.extname(lower) || 'unknown'}" is not supported for extraction in this runtime.`);
   }
 
   return {

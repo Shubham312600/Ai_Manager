@@ -18,6 +18,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocFromServer,
   getDocs,
   getFirestore,
@@ -28,8 +29,16 @@ import {
   where,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { AgentMessage, ProjectAuditReport, UserBookmark } from '../types/workstation';
+import type { AgentMessage, ApkAnalysisReport, ProjectAuditReport, UserBookmark } from '../types/workstation';
 import { buildCloudChatMessagePayload, sanitizeChatMessageId } from '../utils/chatHistory';
+import {
+  buildCloudApkRecordPayload,
+  buildCloudWorkspaceFilePayload,
+  pathToFirestoreDocId,
+  type CloudApkRecord,
+  type CloudWorkspaceFileRecord,
+  type CompactApkAiSnapshot,
+} from '../utils/cloudSyncHelpers';
 
 // Google Workspace OAuth scopes (Drive, Picker, and Gmail) — all configured in OAuth client
 export const WORKSPACE_SCOPES = [
@@ -192,7 +201,7 @@ export async function completePendingRedirectSignIn(): Promise<{ user: User; dri
     if (credential?.accessToken) {
       cachedWorkspaceAccessToken = credential.accessToken;
     }
-    await syncUserProfile(result.user, 'gemini-3.5-flash-lite', true).catch(() => {});
+    await ensureUserProfile(result.user).catch(() => {});
     return { user: result.user, driveToken: cachedWorkspaceAccessToken };
   } catch {
     return null;
@@ -214,7 +223,7 @@ export async function signInWithGoogleAccount(): Promise<User | null> {
   provider.setCustomParameters({ prompt: 'select_account' });
   try {
     const result = await signInWithPopup(auth, provider);
-    await syncUserProfile(result.user, 'gemini-3.5-flash-lite', true).catch(() => {});
+    await ensureUserProfile(result.user).catch(() => {});
     return result.user;
   } catch (err) {
     const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
@@ -232,7 +241,7 @@ export async function signInWithGoogleAccount(): Promise<User | null> {
 export async function signInWithEmailAccount(email: string, password: string): Promise<User> {
   try {
     const result = await signInWithEmailAndPassword(auth, email.trim(), password);
-    await syncUserProfile(result.user, 'gemini-3.5-flash-lite', true).catch(() => {});
+    await ensureUserProfile(result.user).catch(() => {});
     return result.user;
   } catch (err) {
     throw new Error(formatFirebaseAuthError(err));
@@ -246,7 +255,7 @@ export async function registerWithEmailAccount(email: string, password: string):
   try {
     const result = await createUserWithEmailAndPassword(auth, email.trim(), password);
     void sendEmailVerification(result.user).catch(() => {});
-    await syncUserProfile(result.user, 'gemini-3.5-flash-lite', true).catch(() => {});
+    await ensureUserProfile(result.user).catch(() => {});
     return result.user;
   } catch (err) {
     throw new Error(formatFirebaseAuthError(err));
@@ -326,6 +335,30 @@ export const disconnectGoogleDrive = disconnectGoogleWorkspace;
 export async function signOutAccount(): Promise<void> {
   cachedWorkspaceAccessToken = null;
   await signOut(auth);
+}
+
+export async function fetchUserProfile(
+  uid: string,
+): Promise<{ displayName: string; activeModel: string; dualPaneDefault: boolean } | null> {
+  const path = `users/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      displayName: typeof data.displayName === 'string' ? data.displayName : 'Developer',
+      activeModel: typeof data.activeModel === 'string' ? data.activeModel : 'gemini-3.5-flash-lite',
+      dualPaneDefault: typeof data.dualPaneDefault === 'boolean' ? data.dualPaneDefault : true,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function ensureUserProfile(user: User): Promise<void> {
+  const existing = await fetchUserProfile(user.uid).catch(() => null);
+  if (existing) return;
+  await syncUserProfile(user, 'gemini-3.5-flash-lite', true);
 }
 
 export async function syncUserProfile(user: User, activeModel: string, dualPaneDefault: boolean): Promise<void> {
@@ -463,6 +496,130 @@ export async function clearCloudChatHistory(uid: string): Promise<void> {
     const q = query(collection(db, 'users', uid, 'chatMessages'), where('ownerId', '==', uid), limit(100));
     const snap = await getDocs(q);
     await Promise.all(snap.docs.map((d) => deleteDoc(doc(db, 'users', uid, 'chatMessages', d.id))));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchCloudWorkspaceFiles(uid: string): Promise<CloudWorkspaceFileRecord[]> {
+  const path = `users/${uid}/workspaceFiles`;
+  try {
+    const q = query(collection(db, 'users', uid, 'workspaceFiles'), where('ownerId', '==', uid), limit(150));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        const encoding =
+          data.encoding === 'utf8' || data.encoding === 'base64' || data.encoding === 'metadata-only'
+            ? data.encoding
+            : 'metadata-only';
+        return {
+          id: d.id,
+          path: String(data.path ?? ''),
+          name: String(data.name ?? ''),
+          isDirectory: Boolean(data.isDirectory),
+          isBinary: Boolean(data.isBinary),
+          size: typeof data.size === 'number' ? data.size : 0,
+          content: typeof data.content === 'string' ? data.content : '',
+          encoding,
+          updatedAt: data.updatedAt?.toDate ? data.updatedAt.toDate().toISOString() : new Date().toISOString(),
+        };
+      })
+      .filter((f) => Boolean(f.path));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function saveCloudWorkspaceFile(
+  uid: string,
+  input: {
+    path: string;
+    isDirectory?: boolean;
+    isBinary?: boolean;
+    size?: number;
+    content?: string;
+    encoding?: 'utf8' | 'base64' | 'metadata-only';
+  },
+): Promise<void> {
+  const docId = pathToFirestoreDocId(input.path, 'f');
+  const path = `users/${uid}/workspaceFiles/${docId}`;
+  try {
+    const payload = buildCloudWorkspaceFilePayload(uid, input);
+    await setDoc(doc(db, 'users', uid, 'workspaceFiles', docId), {
+      ...payload,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteCloudWorkspaceFile(uid: string, relPath: string): Promise<void> {
+  const docId = pathToFirestoreDocId(relPath, 'f');
+  const path = `users/${uid}/workspaceFiles/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'workspaceFiles', docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchCloudApkRecords(uid: string): Promise<CloudApkRecord[]> {
+  const path = `users/${uid}/apkRecords`;
+  try {
+    const q = query(collection(db, 'users', uid, 'apkRecords'), where('ownerId', '==', uid), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        let summary: CompactApkAiSnapshot | null = null;
+        if (typeof data.summaryJson === 'string' && data.summaryJson.trim()) {
+          try {
+            summary = JSON.parse(data.summaryJson) as CompactApkAiSnapshot;
+          } catch {
+            summary = null;
+          }
+        }
+        return {
+          id: d.id,
+          path: String(data.path ?? ''),
+          fileName: String(data.fileName ?? ''),
+          packageName: String(data.packageName ?? ''),
+          versionName: String(data.versionName ?? ''),
+          versionCode: String(data.versionCode ?? ''),
+          appLabel: String(data.appLabel ?? ''),
+          fileSize: typeof data.fileSize === 'number' ? data.fileSize : 0,
+          sha256: String(data.sha256 ?? ''),
+          summary,
+          updatedAt: data.updatedAt?.toDate ? data.updatedAt.toDate().toISOString() : new Date().toISOString(),
+        };
+      })
+      .filter((r) => Boolean(r.path));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function saveCloudApkRecord(uid: string, report: ApkAnalysisReport): Promise<void> {
+  const docId = pathToFirestoreDocId(report.originalPath, 'apk');
+  const path = `users/${uid}/apkRecords/${docId}`;
+  try {
+    const payload = buildCloudApkRecordPayload(uid, report);
+    await setDoc(doc(db, 'users', uid, 'apkRecords', docId), {
+      ...payload,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteCloudApkRecord(uid: string, relPath: string): Promise<void> {
+  const docId = pathToFirestoreDocId(relPath, 'apk');
+  const path = `users/${uid}/apkRecords/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'apkRecords', docId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }

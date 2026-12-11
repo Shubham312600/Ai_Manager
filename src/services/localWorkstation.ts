@@ -10,7 +10,20 @@ import {
   type RandomAccessSource,
   type StreamingZipEntry,
 } from '../utils/streamingZip';
-import { clearMemoryBlobCache, getLargeBlob, storeLargeBlob } from './apkBlobStore';
+import {
+  clearMemoryBlobCache,
+  copyLargeBlob,
+  deleteLargeBlob,
+  getLargeBlob,
+  moveLargeBlob,
+  storeLargeBlob,
+} from './apkBlobStore';
+import {
+  buildCompactApkSnapshot,
+  type CloudApkRecord,
+  type CloudWorkspaceFileRecord,
+  type CompactApkAiSnapshot,
+} from '../utils/cloudSyncHelpers';
 import type {
   ApkAnalysisReport,
   ApkDexClassInfo,
@@ -33,8 +46,9 @@ import type {
 } from '../types/workstation';
 
 const STORAGE_KEY = 'ai_manager_local_workstation_v2';
+const APK_SNAPSHOT_STORAGE_KEY = 'ai_manager_apk_snapshots_v1';
 const MAX_STORAGE_BYTES = 4_500_000;
-const BLOB_STORE_THRESHOLD_BYTES = 1_000_000; // Store files > 1 MB (and all APKs) in IndexedDB instead of localStorage
+const BLOB_STORE_THRESHOLD_BYTES = 512_000; // Store binary files > 512 KB (and all APKs) in IndexedDB instead of localStorage
 
 interface LocalFsNode {
   path: string;
@@ -182,6 +196,47 @@ function createEmptyState(): LocalWorkstationState {
 
 let memoryState: LocalWorkstationState | null = null;
 const analyzedLocalApks = new Map<string, { report: ApkAnalysisReport; apkPath: string }>();
+let apkSnapshotsCache: Record<string, CompactApkAiSnapshot> | null = null;
+
+function loadApkSnapshots(): Record<string, CompactApkAiSnapshot> {
+  if (apkSnapshotsCache) return apkSnapshotsCache;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(APK_SNAPSHOT_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, CompactApkAiSnapshot>;
+        if (parsed && typeof parsed === 'object') {
+          apkSnapshotsCache = parsed;
+          return apkSnapshotsCache;
+        }
+      }
+    }
+  } catch {
+    // ignore corrupted cache
+  }
+  apkSnapshotsCache = {};
+  return apkSnapshotsCache;
+}
+
+function persistApkSnapshots(map: Record<string, CompactApkAiSnapshot>): void {
+  apkSnapshotsCache = map;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      // Keep at most 12 recent APK snapshots to stay well within localStorage quota
+      const entries = Object.entries(map)
+        .sort((a, b) => (b[1].analyzedAt || '').localeCompare(a[1].analyzedAt || ''))
+        .slice(0, 12);
+      const trimmed: Record<string, CompactApkAiSnapshot> = Object.fromEntries(entries);
+      apkSnapshotsCache = trimmed;
+      const serialized = JSON.stringify(trimmed);
+      if (serialized.length <= 1_800_000) {
+        localStorage.setItem(APK_SNAPSHOT_STORAGE_KEY, serialized);
+      }
+    }
+  } catch {
+    // keep in memory if quota is tight
+  }
+}
 
 function loadState(): LocalWorkstationState {
   if (memoryState) return memoryState;
@@ -215,20 +270,34 @@ function persistState(state: LocalWorkstationState): void {
       const serialized = JSON.stringify(state);
       if (serialized.length <= MAX_STORAGE_BYTES) {
         localStorage.setItem(STORAGE_KEY, serialized);
+      } else {
+        // Evict bulky recycle bin / checkpoint inline content if approaching quota so active files ALWAYS save
+        const leanState: LocalWorkstationState = {
+          ...state,
+          recycleBin: state.recycleBin.slice(0, 5),
+          checkpoints: state.checkpoints.slice(0, 5),
+          executionHistory: state.executionHistory.slice(0, 15),
+        };
+        const leanSerialized = JSON.stringify(leanState);
+        if (leanSerialized.length <= MAX_STORAGE_BYTES) {
+          localStorage.setItem(STORAGE_KEY, leanSerialized);
+        }
       }
     }
   } catch {
-    // Keep working in memory if localStorage quota is exceeded (e.g., large APK upload)
+    // Keep working in memory if localStorage quota is exceeded
   }
 }
 
 export function resetLocalWorkstationForTests(): void {
   memoryState = createEmptyState();
   analyzedLocalApks.clear();
+  apkSnapshotsCache = {};
   clearMemoryBlobCache();
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(APK_SNAPSHOT_STORAGE_KEY);
     }
   } catch {
     // ignore
@@ -639,7 +708,7 @@ export const localWorkstation = {
       .sort((a, b) => a.name.localeCompare(b.name));
 
     const apks = Object.values(state.nodes)
-      .filter((n) => !n.isDirectory && n.path.toLowerCase().endsWith('.apk'))
+      .filter((n) => !n.isDirectory && /\.(apk|apks|xapk)$/i.test(n.path))
       .map((n) => ({
         path: n.path,
         name: baseName(n.path),
@@ -732,6 +801,23 @@ export const localWorkstation = {
     return nodeToBytes(node);
   },
 
+  async readFileBytesAsync(path: string): Promise<Uint8Array> {
+    const state = loadState();
+    const norm = normalizePath(path);
+    const node = state.nodes[norm];
+    if (!node || node.isDirectory) {
+      throw new Error(`File not found: "${norm || path}"`);
+    }
+    if (node.storedInBlobDb) {
+      const blob = await getLargeBlob(norm);
+      if (!blob) {
+        throw new Error(`Binary content for "${norm}" is not cached on this device.`);
+      }
+      return new Uint8Array(await blob.arrayBuffer());
+    }
+    return nodeToBytes(node);
+  },
+
   writeFile(path: string, content: string) {
     const state = loadState();
     const norm = normalizePath(path);
@@ -811,16 +897,28 @@ export const localWorkstation = {
 
     const now = new Date().toISOString();
     const affected = Object.keys(state.nodes).filter((p) => p === norm || p.startsWith(`${norm}/`));
+    const snapshots = loadApkSnapshots();
+    let snapshotsChanged = false;
     for (const oldKey of affected) {
       const suffix = oldKey.slice(norm.length);
       const targetKey = `${nextPath}${suffix}`;
+      const existingNode = state.nodes[oldKey];
       state.nodes[targetKey] = {
-        ...state.nodes[oldKey],
+        ...existingNode,
         path: targetKey,
         modifiedAt: now,
       };
       delete state.nodes[oldKey];
+      if (existingNode.storedInBlobDb) {
+        void moveLargeBlob(oldKey, targetKey).catch(() => {});
+      }
+      if (snapshots[oldKey]) {
+        snapshots[targetKey] = { ...snapshots[oldKey], originalPath: targetKey, fileName: baseName(targetKey) };
+        delete snapshots[oldKey];
+        snapshotsChanged = true;
+      }
     }
+    if (snapshotsChanged) persistApkSnapshots(snapshots);
     persistState(state);
     return { path: nextPath };
   },
@@ -839,18 +937,30 @@ export const localWorkstation = {
 
     const now = new Date().toISOString();
     const affected = Object.keys(state.nodes).filter((p) => p === src || p.startsWith(`${src}/`));
+    const snapshots = loadApkSnapshots();
+    let snapshotsChanged = false;
     for (const oldKey of affected) {
       const suffix = oldKey.slice(src.length);
       const targetKey = `${targetRoot}${suffix}`;
+      const existingNode = state.nodes[oldKey];
       state.nodes[targetKey] = {
-        ...state.nodes[oldKey],
+        ...existingNode,
         path: targetKey,
         modifiedAt: now,
       };
+      if (existingNode.storedInBlobDb) {
+        void (mode === 'move' ? moveLargeBlob(oldKey, targetKey) : copyLargeBlob(oldKey, targetKey)).catch(() => {});
+      }
+      if (snapshots[oldKey]) {
+        snapshots[targetKey] = { ...snapshots[oldKey], originalPath: targetKey, fileName: baseName(targetKey) };
+        if (mode === 'move') delete snapshots[oldKey];
+        snapshotsChanged = true;
+      }
       if (mode === 'move') {
         delete state.nodes[oldKey];
       }
     }
+    if (snapshotsChanged) persistApkSnapshots(snapshots);
     persistState(state);
     return { path: targetRoot };
   },
@@ -866,9 +976,20 @@ export const localWorkstation = {
 
     const affectedKeys = Object.keys(state.nodes).filter((p) => p === norm || p.startsWith(`${norm}/`));
     const snapshotNodes = affectedKeys.map((k) => ({ ...state.nodes[k] }));
+    const snapshots = loadApkSnapshots();
+    let snapshotsChanged = false;
     for (const k of affectedKeys) {
+      const node = state.nodes[k];
       delete state.nodes[k];
+      if (permanent && node?.storedInBlobDb) {
+        void deleteLargeBlob(k).catch(() => {});
+      }
+      if (snapshots[k]) {
+        delete snapshots[k];
+        snapshotsChanged = true;
+      }
     }
+    if (snapshotsChanged) persistApkSnapshots(snapshots);
 
     let recycleEntry: RecycleBinEntry | undefined;
     if (!permanent) {
@@ -887,17 +1008,28 @@ export const localWorkstation = {
     return { deleted: true, recycleEntry };
   },
 
-  getFileProperties(path: string): FileProperties {
+  async getFileProperties(path: string): Promise<FileProperties> {
     const state = loadState();
     const norm = normalizePath(path);
     const node = state.nodes[norm];
     if (!node) throw new Error(`Entry not found: "${norm}"`);
-    const bytes = node.isDirectory ? new Uint8Array(0) : nodeToBytes(node);
-    const digest = node.isDirectory ? '' : fnv1aHex(bytes);
+    let digest = '';
+    if (!node.isDirectory) {
+      if (node.storedInBlobDb) {
+        const blob = await getLargeBlob(norm);
+        if (blob) {
+          digest = await computeFastArchiveFingerprint(blobToRandomAccessSource(blob));
+        } else {
+          digest = loadApkSnapshots()[norm]?.sha256 || 'cloud-metadata-only';
+        }
+      } else {
+        digest = fnv1aHex(nodeToBytes(node));
+      }
+    }
     return {
       ...toFileEntry(node),
       sha256: digest,
-      md5: digest,
+      md5: digest.slice(0, 32),
       createdAt: node.createdAt,
       lineCount: !node.isDirectory && !node.isBinary ? node.content.split(/\r?\n/).length : undefined,
       encoding: node.isBinary ? 'binary' : 'utf-8',
@@ -940,12 +1072,34 @@ export const localWorkstation = {
     return { matches };
   },
 
-  readHex(path: string, offset = 0, length = 512) {
-    const bytes = localWorkstation.readFileBytes(path);
+  async readHex(path: string, offset = 0, length = 512) {
+    const state = loadState();
+    const norm = normalizePath(path);
+    const node = state.nodes[norm];
+    if (!node || node.isDirectory) throw new Error(`File not found: "${norm || path}"`);
+
+    if (node.storedInBlobDb) {
+      const blob = await getLargeBlob(norm);
+      if (!blob) {
+        throw new Error(`Binary data for "${norm}" is not cached locally on this device.`);
+      }
+      const safeOffset = Math.max(0, Math.min(offset, blob.size));
+      const end = Math.min(blob.size, safeOffset + Math.max(1, length));
+      const slice = new Uint8Array(await blob.slice(safeOffset, end).arrayBuffer());
+      return {
+        path: norm,
+        totalSize: blob.size,
+        offset: safeOffset,
+        length: slice.length,
+        bytes: Array.from(slice),
+      };
+    }
+
+    const bytes = nodeToBytes(node);
     const safeOffset = Math.max(0, Math.min(offset, bytes.length));
     const slice = bytes.subarray(safeOffset, Math.min(bytes.length, safeOffset + Math.max(1, length)));
     return {
-      path: normalizePath(path),
+      path: norm,
       totalSize: bytes.length,
       offset: safeOffset,
       length: slice.length,
@@ -953,25 +1107,41 @@ export const localWorkstation = {
     };
   },
 
-  patchHex(path: string, offset: number, patchBytes: number[]) {
+  async patchHex(path: string, offset: number, patchBytes: number[]) {
     const state = loadState();
     const norm = normalizePath(path);
     const node = state.nodes[norm];
     if (!node || node.isDirectory) throw new Error(`File not found: "${norm}"`);
-    const existing = nodeToBytes(node);
+    const existing = await localWorkstation.readFileBytesAsync(norm);
     const next = new Uint8Array(Math.max(existing.length, offset + patchBytes.length));
     next.set(existing, 0);
     patchBytes.forEach((b, i) => {
       next[offset + i] = b & 0xff;
     });
     const now = new Date().toISOString();
-    state.nodes[norm] = {
-      ...node,
-      isBinary: true,
-      content: bytesToBase64(next),
-      size: next.length,
-      modifiedAt: now,
-    };
+    const useBlobDb = node.storedInBlobDb || next.length > BLOB_STORE_THRESHOLD_BYTES;
+    if (useBlobDb) {
+      const copyBuf = new Uint8Array(next.byteLength);
+      copyBuf.set(next);
+      await storeLargeBlob(norm, new Blob([copyBuf.buffer], { type: 'application/octet-stream' }));
+      state.nodes[norm] = {
+        ...node,
+        isBinary: true,
+        storedInBlobDb: true,
+        content: '',
+        size: next.length,
+        modifiedAt: now,
+      };
+    } else {
+      state.nodes[norm] = {
+        ...node,
+        isBinary: true,
+        storedInBlobDb: false,
+        content: bytesToBase64(next),
+        size: next.length,
+        modifiedAt: now,
+      };
+    }
     persistState(state);
     return { path: norm, totalSize: next.length };
   },
@@ -1062,6 +1232,14 @@ export const localWorkstation = {
 
   purgeRecycleBin(id?: string) {
     const state = loadState();
+    const removed = id ? state.recycleBin.filter((r) => r.entry.id === id) : state.recycleBin;
+    for (const item of removed) {
+      for (const node of item.nodes) {
+        if (node.storedInBlobDb) {
+          void deleteLargeBlob(node.path).catch(() => {});
+        }
+      }
+    }
     if (id) {
       state.recycleBin = state.recycleBin.filter((r) => r.entry.id !== id);
     } else {
@@ -1170,52 +1348,70 @@ export const localWorkstation = {
     };
   },
 
-  inspectArchive(path: string): ArchiveInspection {
+  async inspectArchive(path: string): Promise<ArchiveInspection> {
+    const state = loadState();
     const norm = normalizePath(path);
-    const bytes = localWorkstation.readFileBytes(norm);
-    const unzipped = unzipSync(bytes);
+    const node = state.nodes[norm];
+    if (!node || node.isDirectory) throw new Error(`Archive not found: "${norm || path}"`);
+
+    let source: RandomAccessSource;
+    const blob = node.storedInBlobDb ? await getLargeBlob(norm) : null;
+    if (blob) {
+      source = blobToRandomAccessSource(blob);
+    } else if (!node.storedInBlobDb) {
+      source = bufferToRandomAccessSource(nodeToBytes(node));
+    } else {
+      throw new Error('Archive binary is not cached locally on this device.');
+    }
+
+    const zipEntries = await readZipCentralDirectory(source);
     let pathTraversalBlocked = 0;
     let totalUncompressed = 0;
     const entries: ArchiveEntryInfo[] = [];
 
-    for (const [entryPath, data] of Object.entries(unzipped)) {
-      const clean = entryPath.replace(/\\/g, '/');
+    for (const ze of zipEntries) {
+      const clean = ze.name.replace(/\\/g, '/');
       if (clean.includes('..') || clean.startsWith('/')) {
         pathTraversalBlocked++;
         continue;
       }
-      totalUncompressed += data.length;
-      const compressedSize = Math.max(1, Math.round(data.length * 0.65));
+      totalUncompressed += ze.uncompressedSize;
       entries.push({
         path: clean,
-        name: baseName(clean.replace(/\/$/, '')),
-        isDirectory: clean.endsWith('/'),
-        size: data.length,
-        compressedSize,
-        compressionRatio: data.length > 0 ? Math.max(0, Math.round((1 - compressedSize / data.length) * 100)) : 0,
+        name: baseName(clean.replace(/\/$/, '')) || clean,
+        isDirectory: ze.isDirectory,
+        size: ze.uncompressedSize,
+        compressedSize: ze.compressedSize,
+        compressionRatio:
+          ze.uncompressedSize > 0
+            ? Math.max(0, Math.round((1 - ze.compressedSize / ze.uncompressedSize) * 100))
+            : 0,
       });
     }
 
     const bombRisk = totalUncompressed > 50 * 1024 * 1024 || entries.length > 2000;
     return {
       archivePath: norm,
-      format: norm.toLowerCase().endsWith('.apk') ? 'APK (ZIP)' : 'ZIP',
+      format: /\.(apk|apks|xapk)$/i.test(norm) ? 'APK (ZIP)' : 'ZIP',
       entryCount: entries.length,
       totalUncompressedBytes: totalUncompressed,
-      totalCompressedBytes: bytes.length,
+      totalCompressedBytes: source.size,
       integrityValid: true,
       securityChecks: {
         pathTraversalBlocked,
         bombRisk,
         notes: bombRisk ? ['Archive exceeds on-device 50 MB / 2,000 entry guard.'] : ['Zip-slip and size checks passed.'],
       },
-      entries,
+      entries: entries.slice(0, 1500),
     };
   },
 
-  extractArchive(archivePath: string, destDir: string) {
+  async extractArchive(archivePath: string, destDir: string) {
     const state = loadState();
-    const bytes = localWorkstation.readFileBytes(archivePath);
+    const bytes = await localWorkstation.readFileBytesAsync(archivePath);
+    if (bytes.byteLength > 64 * 1024 * 1024) {
+      throw new Error('Archive exceeds the 64 MB on-device extraction limit. Connect a backend server for larger extractions.');
+    }
     const dest = normalizePath(destDir);
     if (!dest) throw new Error('Destination folder is required.');
     ensureDir(state, dest);
@@ -1238,15 +1434,32 @@ export const localWorkstation = {
       if (parent) ensureDir(state, parent);
       const isBinary = data.subarray(0, Math.min(data.length, 4096)).includes(0) || BINARY_EXTS.has(extName(clean));
       const now = new Date().toISOString();
-      state.nodes[target] = {
-        path: target,
-        isDirectory: false,
-        isBinary,
-        content: isBinary ? bytesToBase64(data) : textDecoder.decode(data),
-        size: data.length,
-        createdAt: now,
-        modifiedAt: now,
-      };
+      const useBlobDb = isBinary && (data.length > BLOB_STORE_THRESHOLD_BYTES || /\.(apk|apks|xapk)$/i.test(clean));
+      if (useBlobDb) {
+        const copyBuf = new Uint8Array(data.byteLength);
+        copyBuf.set(data);
+        await storeLargeBlob(target, new Blob([copyBuf.buffer], { type: 'application/octet-stream' }));
+        state.nodes[target] = {
+          path: target,
+          isDirectory: false,
+          isBinary: true,
+          storedInBlobDb: true,
+          content: '',
+          size: data.length,
+          createdAt: now,
+          modifiedAt: now,
+        };
+      } else {
+        state.nodes[target] = {
+          path: target,
+          isDirectory: false,
+          isBinary,
+          content: isBinary ? bytesToBase64(data) : textDecoder.decode(data),
+          size: data.length,
+          createdAt: now,
+          modifiedAt: now,
+        };
+      }
       extractedFiles++;
     }
 
@@ -1254,7 +1467,7 @@ export const localWorkstation = {
     return { destination: dest, extractedFiles, skippedUnsafe };
   },
 
-  createArchive(sourcePaths: string[], outputPath: string, level: 0 | 1 | 6 | 9 = 6) {
+  async createArchive(sourcePaths: string[], outputPath: string, level: 0 | 1 | 6 | 9 = 6) {
     const state = loadState();
     const outNorm = normalizePath(outputPath);
     if (!outNorm) throw new Error('Output archive path is required.');
@@ -1266,14 +1479,14 @@ export const localWorkstation = {
       const rootNode = state.nodes[src];
       if (!rootNode) throw new Error(`Source not found: "${rawSrc}"`);
       if (!rootNode.isDirectory) {
-        zipInput[baseName(src)] = nodeToBytes(rootNode);
+        zipInput[baseName(src)] = await localWorkstation.readFileBytesAsync(src);
         fileCount++;
       } else {
         const prefix = `${src}/`;
         for (const node of Object.values(state.nodes)) {
           if (!node.isDirectory && node.path.startsWith(prefix)) {
             const rel = node.path.slice(prefix.length);
-            zipInput[`${baseName(src)}/${rel}`] = nodeToBytes(node);
+            zipInput[`${baseName(src)}/${rel}`] = await localWorkstation.readFileBytesAsync(node.path);
             fileCount++;
           }
         }
@@ -1284,15 +1497,32 @@ export const localWorkstation = {
     const parent = parentOf(outNorm);
     if (parent) ensureDir(state, parent);
     const now = new Date().toISOString();
-    state.nodes[outNorm] = {
-      path: outNorm,
-      isDirectory: false,
-      isBinary: true,
-      content: bytesToBase64(zipped),
-      size: zipped.length,
-      createdAt: state.nodes[outNorm]?.createdAt ?? now,
-      modifiedAt: now,
-    };
+    const useBlobDb = zipped.length > BLOB_STORE_THRESHOLD_BYTES;
+    if (useBlobDb) {
+      const copyBuf = new Uint8Array(zipped.byteLength);
+      copyBuf.set(zipped);
+      await storeLargeBlob(outNorm, new Blob([copyBuf.buffer], { type: 'application/zip' }));
+      state.nodes[outNorm] = {
+        path: outNorm,
+        isDirectory: false,
+        isBinary: true,
+        storedInBlobDb: true,
+        content: '',
+        size: zipped.length,
+        createdAt: state.nodes[outNorm]?.createdAt ?? now,
+        modifiedAt: now,
+      };
+    } else {
+      state.nodes[outNorm] = {
+        path: outNorm,
+        isDirectory: false,
+        isBinary: true,
+        content: bytesToBase64(zipped),
+        size: zipped.length,
+        createdAt: state.nodes[outNorm]?.createdAt ?? now,
+        modifiedAt: now,
+      };
+    }
     persistState(state);
     return { archivePath: outNorm, fileCount, size: zipped.length };
   },
@@ -1312,26 +1542,179 @@ export const localWorkstation = {
     return analyzedLocalApks.has(apkId);
   },
 
-  async mirrorUploadedApkFile(file: File, targetPath: string): Promise<void> {
+  cacheApkReport(report: ApkAnalysisReport): void {
+    const norm = normalizePath(report.originalPath);
+    if (!norm) return;
+    analyzedLocalApks.set(report.id, { report, apkPath: norm });
+    const snapshots = loadApkSnapshots();
+    snapshots[norm] = buildCompactApkSnapshot(report);
+    persistApkSnapshots(snapshots);
+  },
+
+  getApkSnapshot(apkPath: string): CompactApkAiSnapshot | null {
+    const norm = normalizePath(apkPath);
+    if (!norm) return null;
+    for (const cached of analyzedLocalApks.values()) {
+      if (cached.apkPath === norm) {
+        return buildCompactApkSnapshot(cached.report);
+      }
+    }
+    const snapshots = loadApkSnapshots();
+    return snapshots[norm] ?? null;
+  },
+
+  getAllApkSnapshots(): CompactApkAiSnapshot[] {
+    const byPath = new Map<string, CompactApkAiSnapshot>();
+    const snapshots = loadApkSnapshots();
+    for (const [k, v] of Object.entries(snapshots)) {
+      byPath.set(k, v);
+    }
+    for (const cached of analyzedLocalApks.values()) {
+      byPath.set(cached.apkPath, buildCompactApkSnapshot(cached.report));
+    }
+    return Array.from(byPath.values()).sort((a, b) => (b.analyzedAt || '').localeCompare(a.analyzedAt || ''));
+  },
+
+  getExportableFilesForCloud(): {
+    path: string;
+    isDirectory: boolean;
+    isBinary: boolean;
+    size: number;
+    content: string;
+    encoding: 'utf8' | 'base64' | 'metadata-only';
+  }[] {
+    const state = loadState();
+    return Object.values(state.nodes)
+      .filter((n) => !BASE_DIRS.includes(n.path))
+      .map((n) => ({
+        path: n.path,
+        isDirectory: n.isDirectory,
+        isBinary: n.isBinary,
+        size: n.size,
+        content: n.storedInBlobDb ? '' : n.content,
+        encoding: n.isDirectory
+          ? ('metadata-only' as const)
+          : n.storedInBlobDb
+            ? ('metadata-only' as const)
+            : n.isBinary
+              ? ('base64' as const)
+              : ('utf8' as const),
+      }));
+  },
+
+  hydrateFromCloud(files: CloudWorkspaceFileRecord[], apkRecords: CloudApkRecord[]): { restoredFiles: number; restoredApks: number } {
+    const state = loadState();
+    const snapshots = loadApkSnapshots();
+    let restoredFiles = 0;
+    let restoredApks = 0;
+
+    for (const f of files) {
+      let norm: string;
+      try {
+        norm = normalizePath(f.path);
+      } catch {
+        continue;
+      }
+      if (!norm || BASE_DIRS.includes(norm)) continue;
+      const existing = state.nodes[norm];
+      // Do not clobber a locally-cached binary blob or a newer local edit
+      if (existing?.storedInBlobDb) continue;
+      if (existing && existing.modifiedAt > f.updatedAt) continue;
+
+      const parent = parentOf(norm);
+      if (parent) ensureDir(state, parent);
+
+      state.nodes[norm] = {
+        path: norm,
+        isDirectory: f.isDirectory,
+        isBinary: f.isBinary,
+        storedInBlobDb: f.isBinary && f.encoding === 'metadata-only',
+        content: f.encoding === 'metadata-only' ? '' : f.content,
+        size: f.size,
+        createdAt: existing?.createdAt ?? f.updatedAt,
+        modifiedAt: f.updatedAt,
+      };
+      restoredFiles++;
+    }
+
+    for (const rec of apkRecords) {
+      let norm: string;
+      try {
+        norm = normalizePath(rec.path);
+      } catch {
+        continue;
+      }
+      if (!norm) continue;
+      const parent = parentOf(norm);
+      if (parent) ensureDir(state, parent);
+
+      if (!state.nodes[norm]) {
+        state.nodes[norm] = {
+          path: norm,
+          isDirectory: false,
+          isBinary: true,
+          storedInBlobDb: true,
+          content: '',
+          size: rec.fileSize,
+          createdAt: rec.updatedAt,
+          modifiedAt: rec.updatedAt,
+        };
+      }
+      if (rec.summary && (!snapshots[norm] || (snapshots[norm].analyzedAt || '') <= (rec.summary.analyzedAt || ''))) {
+        snapshots[norm] = rec.summary;
+      }
+      restoredApks++;
+    }
+
+    persistApkSnapshots(snapshots);
+    persistState(state);
+    return { restoredFiles, restoredApks };
+  },
+
+  async mirrorUploadedFile(file: File, targetPath: string): Promise<void> {
     if (file.size > MAX_APK_SIZE_BYTES) return;
     const norm = normalizePath(targetPath);
     if (!norm) return;
     const state = loadState();
     const parent = parentOf(norm);
     if (parent) ensureDir(state, parent);
-    await storeLargeBlob(norm, file);
+    const isApkLike = /\.(apk|apks|xapk)$/i.test(norm);
     const now = new Date().toISOString();
+
+    if (file.size > BLOB_STORE_THRESHOLD_BYTES || isApkLike) {
+      await storeLargeBlob(norm, file);
+      state.nodes[norm] = {
+        path: norm,
+        isDirectory: false,
+        isBinary: true,
+        storedInBlobDb: true,
+        content: '',
+        size: file.size,
+        createdAt: state.nodes[norm]?.createdAt ?? now,
+        modifiedAt: now,
+      };
+      persistState(state);
+      return;
+    }
+
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const sample = buf.subarray(0, Math.min(buf.length, 4096));
+    const isBinary = sample.includes(0) || BINARY_EXTS.has(extName(norm));
     state.nodes[norm] = {
       path: norm,
       isDirectory: false,
-      isBinary: true,
-      storedInBlobDb: true,
-      content: '',
-      size: file.size,
+      isBinary,
+      storedInBlobDb: false,
+      content: isBinary ? bytesToBase64(buf) : textDecoder.decode(buf),
+      size: buf.length,
       createdAt: state.nodes[norm]?.createdAt ?? now,
       modifiedAt: now,
     };
     persistState(state);
+  },
+
+  async mirrorUploadedApkFile(file: File, targetPath: string): Promise<void> {
+    return localWorkstation.mirrorUploadedFile(file, targetPath);
   },
 
   listApks() {
@@ -1380,17 +1763,56 @@ export const localWorkstation = {
     const norm = normalizePath(apkPath);
     const state = loadState();
     const node = state.nodes[norm];
-    if (!node || node.isDirectory) {
+    const cachedSnap = loadApkSnapshots()[norm];
+    if ((!node || node.isDirectory) && !cachedSnap) {
       throw new Error(`APK not found: "${apkPath}"`);
     }
 
-    let source: RandomAccessSource;
+    let source: RandomAccessSource | null = null;
     const blob = await getLargeBlob(norm);
     if (blob) {
       source = blobToRandomAccessSource(blob);
-    } else if (!node.storedInBlobDb) {
+    } else if (node && !node.isDirectory && !node.storedInBlobDb) {
       source = bufferToRandomAccessSource(localWorkstation.readFileBytes(norm));
-    } else {
+    }
+
+    if (!source) {
+      if (cachedSnap) {
+        const reconstructed: ApkAnalysisReport = {
+          id: cachedSnap.id,
+          fileName: cachedSnap.fileName,
+          originalPath: cachedSnap.originalPath,
+          workingCopyPath: cachedSnap.originalPath,
+          fileSize: cachedSnap.fileSize,
+          sha256: cachedSnap.sha256,
+          analyzedAt: cachedSnap.analyzedAt,
+          manifest: cachedSnap.manifest,
+          entries: cachedSnap.entries.map((e) => ({
+            path: e.path,
+            name: baseName(e.path.replace(/\/$/, '')) || e.path,
+            isDirectory: e.isDirectory,
+            size: e.size,
+            compressedSize: e.size,
+            compressionRatio: 0,
+          })),
+          architectures: cachedSnap.architectures,
+          nativeLibraries: cachedSnap.nativeLibraries,
+          dexFiles: cachedSnap.dexFiles,
+          resources: cachedSnap.resources,
+          layouts: cachedSnap.layouts.map((l) => ({
+            ...l,
+            rootNode: parseXmlToLayoutTree(l.rawXml),
+          })),
+          certificate: cachedSnap.certificate,
+          limitations: [
+            ...cachedSnap.limitations,
+            'Restored from your cloud account snapshot. Manifest, layouts, resources, and DEX classes are available; re-import the raw APK file to repackage or inspect uncached binary entries.',
+          ],
+          obfuscationDetected: cachedSnap.obfuscationDetected,
+        };
+        analyzedLocalApks.set(reconstructed.id, { report: reconstructed, apkPath: norm });
+        return { report: reconstructed };
+      }
       throw new Error('APK binary handle is no longer cached in browser storage. Please re-import the APK from your device.');
     }
 
@@ -1403,7 +1825,7 @@ export const localWorkstation = {
     const fingerprint = await computeFastArchiveFingerprint(source);
     const id = `apk_${fingerprint.slice(0, 12)}`;
     const limitations: string[] = [
-      'Running in On-Device Standalone Mode: binary AXML, ZIP Central Directory, and DEX class metadata are parsed locally using zero-OOM random-access slicing (supports APKs up to 2 GB).',
+      'Running in On-Device Standalone Mode: binary AXML, ZIP Central Directory, ARSC strings, and DEX class metadata are parsed locally using zero-OOM random-access slicing (supports APKs up to 2 GB).',
     ];
 
     const manifestMeta = entryMap.get('AndroidManifest.xml');
@@ -1412,28 +1834,40 @@ export const localWorkstation = {
     }
     const manifestBytes = await extractZipEntry(source, manifestMeta, 16 * 1024 * 1024);
     const decodedManifest = decodeAxmlMinimal(manifestBytes);
-    const manifestAttrs = parseXmlAttributes(decodedManifest.xml.match(/<manifest[^>]*>/)?.[0] ?? '');
-    const appAttrs = parseXmlAttributes(decodedManifest.xml.match(/<application[^>]*>/)?.[0] ?? '');
-    const sdkAttrs = parseXmlAttributes(decodedManifest.xml.match(/<uses-sdk[^>]*>/)?.[0] ?? '');
+    const manifestAttrs = parseXmlAttributes(decodedManifest.xml.match(/<manifest\b[^>]*>/)?.[0] ?? '');
+    const appAttrs = parseXmlAttributes(decodedManifest.xml.match(/<application\b[^>]*>/)?.[0] ?? '');
+    const sdkAttrs = parseXmlAttributes(decodedManifest.xml.match(/<uses-sdk\b[^>]*>/)?.[0] ?? '');
 
     const permissions = Array.from(
-      decodedManifest.xml.matchAll(/<uses-permission[^>]*android:name="([^"]+)"/g),
-      (m) => m[1],
+      new Set(
+        Array.from(
+          decodedManifest.xml.matchAll(/<uses-permission\b[^>]*android:name="([^"]+)"/g),
+          (m) => m[1],
+        ),
+      ),
     );
-    const activities = Array.from(
-      decodedManifest.xml.matchAll(/<activity[^>]*android:name="([^"]+)"/g),
-      (m) => ({ name: m[1], exported: /exported="true"/.test(m[0]), isLauncher: false }),
-    );
+    const activityMap = new Map<string, { name: string; exported: boolean; isLauncher: boolean }>();
+    for (const block of decodedManifest.xml.matchAll(/<activity\b([^>]*?)(?:\/>|>([\s\S]*?)<\/activity>)/g)) {
+      const attrs = parseXmlAttributes(block[1] ?? '');
+      const name = attrs['android:name'] || attrs.name;
+      if (!name) continue;
+      const body = block[2] ?? '';
+      const isLauncher =
+        body.includes('android.intent.action.MAIN') && body.includes('android.intent.category.LAUNCHER');
+      const exported = attrs['android:exported'] === 'true' || (attrs['android:exported'] !== 'false' && isLauncher);
+      activityMap.set(name, { name, exported, isLauncher });
+    }
+    const activities = Array.from(activityMap.values());
     const services = Array.from(
-      decodedManifest.xml.matchAll(/<service[^>]*android:name="([^"]+)"/g),
+      decodedManifest.xml.matchAll(/<service\b[^>]*android:name="([^"]+)"/g),
       (m) => m[1],
     );
     const receivers = Array.from(
-      decodedManifest.xml.matchAll(/<receiver[^>]*android:name="([^"]+)"/g),
+      decodedManifest.xml.matchAll(/<receiver\b[^>]*android:name="([^"]+)"/g),
       (m) => m[1],
     );
     const providers = Array.from(
-      decodedManifest.xml.matchAll(/<provider[^>]*android:name="([^"]+)"/g),
+      decodedManifest.xml.matchAll(/<provider\b[^>]*android:name="([^"]+)"/g),
       (m) => m[1],
     );
 
@@ -1443,6 +1877,7 @@ export const localWorkstation = {
       .sort((a, b) => a.name.localeCompare(b.name))
       .slice(0, 30);
 
+    const launcherActivity = activities.find((a) => a.isLauncher)?.name ?? activities[0]?.name ?? null;
     for (const meta of layoutMetas) {
       try {
         const data = await extractZipEntry(source, meta, 4 * 1024 * 1024);
@@ -1451,7 +1886,7 @@ export const localWorkstation = {
         layouts.push({
           layoutFile: meta.name,
           screenName,
-          linkedActivity: activities[0]?.name ?? null,
+          linkedActivity: launcherActivity,
           rootNode: parseXmlToLayoutTree(decoded.xml),
           rawXml: decoded.xml,
         });
@@ -1472,6 +1907,65 @@ export const localWorkstation = {
         dexFiles.push(parseDexMinimal(meta.name, data));
       } catch (err) {
         limitations.push(`Could not parse ${meta.name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    // Minimal resources.arsc global string pool extraction for on-device inspection
+    const resources: ApkResourceEntry[] = [];
+    const arscMeta = entryMap.get('resources.arsc');
+    if (arscMeta && arscMeta.uncompressedSize <= 24 * 1024 * 1024) {
+      try {
+        const arscBytes = await extractZipEntry(source, arscMeta, 24 * 1024 * 1024);
+        if (arscBytes.length >= 40) {
+          const av = new DataView(arscBytes.buffer, arscBytes.byteOffset, arscBytes.byteLength);
+          // Resource table header is 12 bytes, followed by global ResStringPool (chunkType 0x0001)
+          const spOffset = av.getUint16(2, true);
+          if (spOffset + 28 <= arscBytes.length && av.getUint16(spOffset, true) === 0x0001) {
+            const spHeaderSize = av.getUint16(spOffset + 2, true);
+            const strCount = Math.min(av.getUint32(spOffset + 8, true), 400);
+            const flags = av.getUint32(spOffset + 16, true);
+            const stringsStart = av.getUint32(spOffset + 20, true);
+            const isUtf8 = (flags & 0x00000100) !== 0;
+            for (let i = 0; i < strCount && resources.length < 150; i++) {
+              const offPos = spOffset + spHeaderSize + i * 4;
+              if (offPos + 4 > arscBytes.length) break;
+              const strOff = av.getUint32(offPos, true);
+              let p = spOffset + stringsStart + strOff;
+              if (p >= arscBytes.length) continue;
+              let val = '';
+              if (isUtf8) {
+                const cLen = arscBytes[p++];
+                if (cLen & 0x80) p++;
+                let bLen = arscBytes[p++];
+                if (bLen & 0x80) bLen = ((bLen & 0x7f) << 8) | arscBytes[p++];
+                val = textDecoder.decode(arscBytes.subarray(p, Math.min(arscBytes.length, p + bLen)));
+              } else {
+                let cLen = av.getUint16(p, true);
+                p += 2;
+                if (cLen & 0x8000) {
+                  cLen = ((cLen & 0x7fff) << 16) | av.getUint16(p, true);
+                  p += 2;
+                }
+                for (let c = 0; c < Math.min(cLen, 200) && p + 1 < arscBytes.length; c++) {
+                  val += String.fromCharCode(av.getUint16(p, true));
+                  p += 2;
+                }
+              }
+              const trimmed = val.trim();
+              if (trimmed && trimmed.length <= 240 && !trimmed.startsWith('res/')) {
+                resources.push({
+                  idHex: `0x7f0e${i.toString(16).padStart(4, '0')}`,
+                  type: 'string',
+                  name: `str_${i}`,
+                  value: trimmed,
+                  qualifier: 'default',
+                });
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore non-standard ARSC layouts
       }
     }
 
@@ -1502,7 +1996,17 @@ export const localWorkstation = {
           ? Math.max(0, Math.round((1 - e.compressedSize / e.uncompressedSize) * 100))
           : 0,
     }));
-    const resources: ApkResourceEntry[] = [];
+
+    const shortClassCount = dexFiles.reduce(
+      (acc, d) =>
+        acc +
+        d.classes.filter((c) => {
+          const simple = c.className.split('.').pop() || '';
+          return simple.length <= 2;
+        }).length,
+      0,
+    );
+    const totalClassCount = dexFiles.reduce((acc, d) => acc + d.classes.length, 0);
 
     const report: ApkAnalysisReport = {
       id,
@@ -1550,10 +2054,10 @@ export const localWorkstation = {
         note: 'Parsed locally in On-Device Mode.',
       },
       limitations,
-      obfuscationDetected: false,
+      obfuscationDetected: totalClassCount >= 10 && shortClassCount / totalClassCount >= 0.35,
     };
 
-    analyzedLocalApks.set(id, { report, apkPath: norm });
+    localWorkstation.cacheApkReport(report);
     return { report };
   },
 

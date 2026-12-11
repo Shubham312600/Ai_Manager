@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { WORKSPACE_ROOT, resolveSafePath, toRelativeWorkspacePath } from './workspaceFs.ts';
+import { WORKSPACE_ROOT, ensureWorkspaceInitialized, resolveSafePath, toRelativeWorkspacePath } from './workspaceFs.ts';
 import type { DetectedRuntime, ExecutionResult } from '../../src/types/workstation';
 
 const execFileAsync = promisify(execFile);
@@ -130,6 +131,9 @@ export async function executeWorkspaceFile(relativeFilePath: string): Promise<Ex
   let language: string;
   let runtimeName: string;
 
+  let compiledTmpBin: string | null = null;
+  let displayCommand = '';
+
   if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
     cmd = 'node';
     args = [absFile];
@@ -155,6 +159,44 @@ export async function executeWorkspaceFile(relativeFilePath: string): Promise<Ex
     args = [absFile];
     language = 'bash';
     runtimeName = 'POSIX Shell';
+  } else if (ext === '.c' || ext === '.cpp' || ext === '.cc') {
+    const gccRt = runtimes.find((r) => r.id === 'gcc');
+    if (!gccRt?.available) {
+      throw new Error('GCC compiler is not available on this host.');
+    }
+    compiledTmpBin = path.join(os.tmpdir(), `aimanager_bin_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`);
+    const compiler = ext === '.c' ? 'gcc' : 'g++';
+    language = ext === '.c' ? 'c' : 'cpp';
+    runtimeName = ext === '.c' ? 'GCC (C)' : 'G++ (C++)';
+    displayCommand = `${compiler} ${path.basename(absFile)} && ./a.out`;
+    try {
+      await execFileAsync(compiler, [absFile, '-o', compiledTmpBin], {
+        cwd: path.dirname(absFile),
+        timeout: EXEC_TIMEOUT_MS,
+        maxBuffer: MAX_OUTPUT_BYTES,
+      });
+    } catch (compileErr: unknown) {
+      const ce = compileErr as { stdout?: string; stderr?: string; code?: number | string; message?: string };
+      await fs.unlink(compiledTmpBin).catch(() => {});
+      const compileRecord: ExecutionResult = {
+        id: `run_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        language,
+        runtime: runtimeName,
+        filePath: toRelativeWorkspacePath(absFile),
+        command: `${compiler} ${path.basename(absFile)}`,
+        stdout: (ce.stdout ?? '').slice(0, 64_000),
+        stderr: (ce.stderr ?? ce.message ?? 'Compilation failed').slice(0, 32_000),
+        exitCode: typeof ce.code === 'number' ? ce.code : 1,
+        durationMs: 0,
+        timedOut: false,
+        timestamp: new Date().toISOString(),
+      };
+      executionHistory.unshift(compileRecord);
+      if (executionHistory.length > 50) executionHistory.pop();
+      return compileRecord;
+    }
+    cmd = compiledTmpBin;
+    args = [];
   } else {
     throw new Error(`Execution not supported for "${ext || 'unknown'}" files in this host environment.`);
   }
@@ -184,6 +226,10 @@ export async function executeWorkspaceFile(relativeFilePath: string): Promise<Ex
     stderr = e.stderr ?? e.message ?? 'Execution failed';
     exitCode = typeof e.code === 'number' ? e.code : 1;
     timedOut = Boolean(e.killed || e.signal === 'SIGTERM');
+  } finally {
+    if (compiledTmpBin) {
+      await fs.unlink(compiledTmpBin).catch(() => {});
+    }
   }
 
   const record: ExecutionResult = {
@@ -191,7 +237,7 @@ export async function executeWorkspaceFile(relativeFilePath: string): Promise<Ex
     language,
     runtime: runtimeName,
     filePath: toRelativeWorkspacePath(absFile),
-    command: `${path.basename(cmd)} ${path.basename(absFile)}`,
+    command: displayCommand || `${path.basename(cmd)} ${path.basename(absFile)}`,
     stdout: stdout.slice(0, 64_000),
     stderr: stderr.slice(0, 32_000),
     exitCode,
@@ -236,10 +282,20 @@ export async function runConfinedTerminalCommand(rawCommand: string, cwdRel = ''
     python3: new Set(['-c', '-m']),
   };
   const blockedForBin = blockedFlagsByBin[bin];
-  // Validate flags and ensure path-like arguments stay inside WORKSPACE_ROOT
+  // Validate flags (including --flag=value and -e... prefix bypasses) and ensure path-like arguments stay inside WORKSPACE_ROOT
   for (const arg of args) {
-    if (blockedForBin?.has(arg)) {
-      throw new Error(`Flag "${arg}" is disabled for "${bin}" in confined terminal mode. Run workspace scripts via Build Center instead.`);
+    if (blockedForBin) {
+      const flagHead = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
+      const isBlockedShortPrefix =
+        arg.startsWith('-') &&
+        !arg.startsWith('--') &&
+        arg.length > 2 &&
+        blockedForBin.has(arg.slice(0, 2));
+      if (blockedForBin.has(arg) || blockedForBin.has(flagHead) || isBlockedShortPrefix) {
+        throw new Error(
+          `Flag "${arg}" is disabled for "${bin}" in confined terminal mode. Run workspace scripts via Build Center instead.`,
+        );
+      }
     }
     if (arg.startsWith('-')) continue;
     if (arg.includes('..') || arg.startsWith('/')) {
@@ -298,7 +354,14 @@ export async function inspectProjectBuildCapabilities(projectRelPath: string): P
   entryHtml: string | null;
   availableRuntimes: DetectedRuntime[];
 }> {
-  const absDir = resolveSafePath(projectRelPath);
+  await ensureWorkspaceInitialized();
+  let absDir = resolveSafePath(projectRelPath || 'projects');
+  try {
+    const st = await fs.stat(absDir);
+    if (!st.isDirectory()) absDir = resolveSafePath('projects');
+  } catch {
+    absDir = resolveSafePath('projects');
+  }
   const items = await fs.readdir(absDir, { withFileTypes: true });
   const names = items.map((i) => i.name);
   const detectedStack: string[] = [];
@@ -311,11 +374,12 @@ export async function inspectProjectBuildCapabilities(projectRelPath: string): P
   }
   if (names.some((n) => n.endsWith('.js') || n.endsWith('.ts'))) detectedStack.push('JavaScript / TypeScript');
   if (names.some((n) => n.endsWith('.py'))) detectedStack.push('Python 3');
+  if (names.some((n) => n.endsWith('.c') || n.endsWith('.cpp') || n.endsWith('.cc'))) detectedStack.push('C / C++ (GCC)');
   if (names.some((n) => n.endsWith('.kt') || n.endsWith('.java'))) detectedStack.push('Android Kotlin / Java (Requires External Gradle SDK)');
   if (names.includes('package.json')) detectedStack.push('Node.js Package');
 
   for (const item of items) {
-    if (!item.isDirectory() && /\.(js|mjs|ts|py|sh)$/i.test(item.name)) {
+    if (!item.isDirectory() && /\.(js|mjs|ts|py|sh|c|cpp|cc)$/i.test(item.name)) {
       runnableFiles.push(toRelativeWorkspacePath(path.join(absDir, item.name)));
     }
   }

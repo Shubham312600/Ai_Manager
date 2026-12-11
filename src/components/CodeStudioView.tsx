@@ -73,6 +73,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   const [hexPath, setHexPath] = useState<string>('');
   const [hexData, setHexData] = useState<{ totalSize: number; offset: number; bytes: number[] } | null>(null);
   const [hexOffsetInput, setHexOffsetInput] = useState('0');
+  const [committedHexTarget, setCommittedHexTarget] = useState<{ path: string; offset: number } | null>(null);
   const [selectedByteIdx, setSelectedByteIdx] = useState<number | null>(null);
   const [byteEditHex, setByteEditHex] = useState('');
 
@@ -106,6 +107,8 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
         const res = await api.readFile(filePath);
         if (res.isBinary) {
           setHexPath(filePath);
+          setHexOffsetInput('0');
+          setCommittedHexTarget({ path: filePath, offset: 0 });
           setSubMode('hex');
           onNotify(`"${filePath}" is binary — opened in Hex Editor.`);
           return;
@@ -137,6 +140,8 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
     if (initialFilePath) {
       if (initialMode === 'hex') {
         setHexPath(initialFilePath);
+        setHexOffsetInput('0');
+        setCommittedHexTarget({ path: initialFilePath, offset: 0 });
         setSubMode('hex');
       } else {
         setSubMode(initialMode);
@@ -159,11 +164,11 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   );
 
   useEffect(() => {
-    if (subMode === 'hex' && hexPath) {
+    if (subMode === 'hex' && committedHexTarget?.path) {
       setSelectedByteIdx(null);
-      loadHexSlice(hexPath, Number(hexOffsetInput) || 0);
+      void loadHexSlice(committedHexTarget.path, committedHexTarget.offset);
     }
-  }, [subMode, hexPath, loadHexSlice, hexOffsetInput]);
+  }, [subMode, committedHexTarget, loadHexSlice]);
 
   const activeTab = useMemo(() => tabs.find((t) => t.path === activeTabPath) ?? null, [tabs, activeTabPath]);
   const activeLang = useMemo(
@@ -483,15 +488,13 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                       type="button"
                       aria-label={`Close ${tab.name}`}
                       onClick={() => {
-                        setTabs((prev) => {
-                          const remaining = prev.filter((t) => t.path !== tab.path);
-                          if (activeTabPath === tab.path) {
-                            const nextPath = remaining[0]?.path ?? null;
-                            setActiveTabPath(nextPath);
-                            onActiveFileChange(nextPath);
-                          }
-                          return remaining;
-                        });
+                        const remaining = tabs.filter((t) => t.path !== tab.path);
+                        setTabs(remaining);
+                        if (activeTabPath === tab.path) {
+                          const nextPath = remaining[0]?.path ?? null;
+                          setActiveTabPath(nextPath);
+                          onActiveFileChange(nextPath);
+                        }
                       }}
                       className="pr-2.5 pl-0.5 py-2 text-slate-500 hover:text-slate-200"
                     >
@@ -626,8 +629,18 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               <h2 className="text-lg font-semibold text-slate-100">Live Preview Engine</h2>
               <p className="text-xs text-slate-400">
                 Status:{' '}
-                <span className={previewUrl ? 'text-emerald-400 font-mono font-semibold' : 'text-amber-400 font-mono font-semibold'}>
-                  {previewUrl ? 'LIVE (Web Sandbox)' : 'NOT SUPPORTED for active file type'}
+                <span
+                  className={
+                    localPreviewHtml || previewUrl
+                      ? 'text-emerald-400 font-mono font-semibold'
+                      : 'text-amber-400 font-mono font-semibold'
+                  }
+                >
+                  {localPreviewHtml
+                    ? 'LIVE (On-Device Sandbox)'
+                    : previewUrl
+                      ? 'LIVE (Web Sandbox)'
+                      : 'NOT SUPPORTED for active file type'}
                 </span>
               </p>
             </div>
@@ -680,7 +693,18 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 {hexPath} {hexData ? `· ${formatBytes(hexData.totalSize)} total · showing ${hexData.bytes.length} bytes` : ''}
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2 text-xs w-full sm:w-auto">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const trimmed = hexPath.trim();
+                if (!trimmed) return;
+                const off = Math.max(0, Number(hexOffsetInput) || 0);
+                setCommittedHexTarget({ path: trimmed, offset: off });
+                setSelectedByteIdx(null);
+                void loadHexSlice(trimmed, off);
+              }}
+              className="flex flex-wrap items-center gap-2 text-xs w-full sm:w-auto"
+            >
               <input
                 type="text"
                 aria-label="Binary file workspace path"
@@ -699,13 +723,12 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 placeholder="Offset"
               />
               <button
-                type="button"
-                onClick={() => loadHexSlice(hexPath, Number(hexOffsetInput) || 0)}
+                type="submit"
                 className="px-3 py-1.5 rounded-lg bg-cyan-500 text-slate-950 font-semibold whitespace-nowrap"
               >
                 Load Bytes
               </button>
-            </div>
+            </form>
           </div>
 
           {selectedByteIdx !== null && hexData && (

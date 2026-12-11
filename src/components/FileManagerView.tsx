@@ -197,6 +197,31 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
     }
   };
 
+  const refreshAffectedPanes = useCallback(
+    async (primarySide: 'left' | 'right', explicitPath?: string) => {
+      const primaryPane = paneRef.current[primarySide];
+      const primaryPath = explicitPath ?? primaryPane.path;
+      const oppositeSide: 'left' | 'right' = primarySide === 'left' ? 'right' : 'left';
+      const oppositePane = paneRef.current[oppositeSide];
+
+      const normPrimary = primaryPath === '/' ? '' : primaryPath;
+      const normOpposite = oppositePane.path === '/' ? '' : oppositePane.path;
+      const related =
+        dualPane &&
+        (normOpposite === normPrimary ||
+          normOpposite.startsWith(`${normPrimary}/`) ||
+          normPrimary.startsWith(`${normOpposite}/`) ||
+          normPrimary === '' ||
+          normOpposite === '');
+
+      await loadPane(primarySide, primaryPath);
+      if (related) {
+        await loadPane(oppositeSide, oppositePane.path);
+      }
+    },
+    [dualPane, loadPane],
+  );
+
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newItemModal || !newItemName.trim()) return;
@@ -204,9 +229,10 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
     try {
       await api.createEntry(pane.path === '/' ? '' : pane.path, newItemName.trim(), newItemModal.type);
       onNotify(`Created ${newItemModal.type} "${newItemName.trim()}"`);
+      const side = newItemModal.side;
       setNewItemModal(null);
       setNewItemName('');
-      loadPane(newItemModal.side, pane.path);
+      await refreshAffectedPanes(side, pane.path);
       onWorkspaceMutated?.();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Creation failed', 'error');
@@ -222,7 +248,7 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
       const side = renameTarget.side;
       setRenameTarget(null);
       setRenameValue('');
-      loadPane(side);
+      await refreshAffectedPanes(side);
       onWorkspaceMutated?.();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Rename failed', 'error');
@@ -233,7 +259,7 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
     try {
       await api.deleteEntry(entry.path, false);
       onNotify(`Moved "${entry.name}" to Recycle Bin`);
-      loadPane(side);
+      await refreshAffectedPanes(side);
       onWorkspaceMutated?.();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Delete failed', 'error');
@@ -271,7 +297,7 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
       if (/\.(apk|apks|xapk)$/i.test(file.name)) {
         setRecentUploadedApk({ path: res.path, name: file.name });
       }
-      await loadPane(side);
+      await refreshAffectedPanes(side);
       onWorkspaceMutated?.();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Upload failed', 'error');
@@ -815,7 +841,19 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => (m.isDirectory ? loadPane(activeSide, m.path) : onOpenInCodeStudio(m.path))}
+                    onClick={() => {
+                      if (m.isDirectory) {
+                        loadPane(activeSide, m.path);
+                      } else if (/\.(apk|apks|xapk)$/i.test(m.path)) {
+                        onOpenInApk(m.path);
+                      } else if (/\.(zip|tar|gz|tgz|jar|aab)$/i.test(m.path)) {
+                        onOpenInArchive(m.path);
+                      } else if (/\.(dex|so|png|jpe?g|webp|gif|pdf|bin|class|arsc|wasm)$/i.test(m.path)) {
+                        onOpenInHex(m.path);
+                      } else {
+                        onOpenInCodeStudio(m.path);
+                      }
+                    }}
                     className="px-2.5 py-1 rounded bg-elevated text-slate-200 hover:text-cyan-300 whitespace-nowrap"
                   >
                     Open
@@ -837,9 +875,14 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
                 <button
                   type="button"
                   onClick={async () => {
-                    await api.purgeRecycleBin();
-                    onNotify('Recycle Bin emptied');
-                    loadRecycle();
+                    try {
+                      await api.purgeRecycleBin();
+                      onNotify('Recycle Bin emptied');
+                      await loadRecycle();
+                      onWorkspaceMutated?.();
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : 'Failed to empty Recycle Bin', 'error');
+                    }
                   }}
                   className="px-3 py-1 rounded-lg bg-rose-500/15 text-rose-300 border border-rose-500/30 text-xs"
                 >

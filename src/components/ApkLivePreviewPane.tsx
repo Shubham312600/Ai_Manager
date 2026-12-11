@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Crosshair,
@@ -46,6 +46,12 @@ export const ApkLivePreviewPane: React.FC<ApkLivePreviewPaneProps> = ({
   const [inputValues, setInputValues] = useState<Record<string, string>>({});
   const [toggleStates, setToggleStates] = useState<Record<string, boolean>>({});
   const [lastActionLog, setLastActionLog] = useState<string | null>(null);
+
+  useEffect(() => {
+    setInputValues({});
+    setToggleStates({});
+    setLastActionLog(null);
+  }, [screenName]);
 
   const isLightPhone = deviceTheme === 'light';
 
