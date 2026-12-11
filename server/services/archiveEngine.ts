@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { unzipSync, zipSync, type Zippable } from 'fflate';
+import { Unzip, UnzipInflate, zipSync, type Zippable } from 'fflate';
 import { resolveSafePath, toRelativeWorkspacePath } from './workspaceFs.ts';
 import type { ArchiveEntryInfo, ArchiveInspection } from '../../src/types/workstation';
 
@@ -17,13 +17,126 @@ export const ARCHIVE_FORMAT_SUPPORT = [
 ];
 
 function isSafeArchiveEntryPath(entryPath: string): boolean {
-  if (!entryPath) return false;
+  if (!entryPath || entryPath.includes('\0')) return false;
   const normalized = entryPath.replace(/\\/g, '/');
-  if (normalized.startsWith('/') || normalized.startsWith('..') || normalized.includes('/../') || normalized.endsWith('/..')) {
-    return false;
+  if (normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) return false;
+
+  const pathWithoutTrailingSlash = normalized.endsWith('/') ? normalized.slice(0, -1) : normalized;
+  if (!pathWithoutTrailingSlash) return false;
+  return pathWithoutTrailingSlash.split('/').every(
+    (segment) => segment.length > 0 && segment !== '.' && segment !== '..' && !/^[a-zA-Z]:/.test(segment),
+  );
+}
+
+interface StreamedZipEntry {
+  key: string;
+  size: number;
+  data: Uint8Array | null;
+  compressedSize: number;
+  isDirectory: boolean;
+}
+
+interface StreamedZipResult {
+  entries: StreamedZipEntry[];
+  totalUncompressedBytes: number;
+  skippedUnsafe: number;
+  entryLimitExceeded: boolean;
+}
+
+function streamZipEntries(raw: Uint8Array, collectData: boolean): StreamedZipResult {
+  const entries: StreamedZipEntry[] = [];
+  let totalUncompressedBytes = 0;
+  let skippedUnsafe = 0;
+  let entryCount = 0;
+  let entryLimitExceeded = false;
+  let failure: Error | null = null;
+
+  const unzipper = new Unzip((file) => {
+    if (failure) return;
+    entryCount += 1;
+    if (entryCount > MAX_ARCHIVE_ENTRIES) {
+      entryLimitExceeded = true;
+      return;
+    }
+    if (!isSafeArchiveEntryPath(file.name)) {
+      skippedUnsafe += 1;
+      return;
+    }
+    const declaredSize = file.originalSize ?? 0;
+    if (declaredSize > MAX_UNCOMPRESSED_BYTES - totalUncompressedBytes) {
+      failure = new Error(
+        `ZIP uncompressed payload exceeds the ${MAX_UNCOMPRESSED_BYTES / (1024 * 1024)} MB safety limit.`,
+      );
+      return;
+    }
+
+    const chunks: Uint8Array[] = [];
+    let entryBytes = 0;
+    file.ondata = (error, chunk, final) => {
+      if (failure) return;
+      if (error) {
+        failure = new Error(`Unable to decompress ZIP entry "${file.name}".`);
+        return;
+      }
+
+      entryBytes += chunk.byteLength;
+      totalUncompressedBytes += chunk.byteLength;
+      if (totalUncompressedBytes > MAX_UNCOMPRESSED_BYTES) {
+        failure = new Error(
+          `ZIP uncompressed payload exceeds the ${MAX_UNCOMPRESSED_BYTES / (1024 * 1024)} MB safety limit.`,
+        );
+        file.terminate?.();
+        return;
+      }
+
+      if (collectData && chunk.byteLength > 0) chunks.push(chunk);
+      if (!final) return;
+
+      let data: Uint8Array | null = null;
+      if (collectData) {
+        data = new Uint8Array(entryBytes);
+        let offset = 0;
+        for (const part of chunks) {
+          data.set(part, offset);
+          offset += part.byteLength;
+        }
+        chunks.length = 0;
+      }
+
+      entries.push({
+        key: file.name,
+        size: entryBytes,
+        data,
+        compressedSize: file.size ?? 0,
+        isDirectory: file.name.endsWith('/'),
+      });
+    };
+
+    try {
+      file.start();
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error('Unable to start ZIP entry decompression.');
+    }
+  });
+  unzipper.register(UnzipInflate);
+
+  try {
+    if (raw.byteLength === 0) {
+      unzipper.push(new Uint8Array(0), true);
+    } else {
+      const inputChunkSize = 64 * 1024;
+      for (let offset = 0; offset < raw.byteLength; offset += inputChunkSize) {
+        const end = Math.min(offset + inputChunkSize, raw.byteLength);
+        unzipper.push(raw.subarray(offset, end), end === raw.byteLength);
+        if (failure) break;
+      }
+    }
+  } catch (error) {
+    if (!failure) failure = error instanceof Error ? error : new Error('Invalid ZIP archive.');
   }
-  if (/^[a-zA-Z]:/.test(normalized)) return false;
-  return true;
+
+  if (failure) throw failure;
+  return { entries, totalUncompressedBytes, skippedUnsafe, entryLimitExceeded };
 }
 
 function parseTarEntries(buf: Buffer): { name: string; data: Uint8Array; isDirectory: boolean }[] {
@@ -116,38 +229,21 @@ export async function inspectArchive(relativePath: string): Promise<ArchiveInspe
     });
   } else if (lower.endsWith('.zip') || lower.endsWith('.apk') || lower.endsWith('.jar') || lower.endsWith('.aab') || lower.endsWith('.apks') || lower.endsWith('.xapk')) {
     format = path.extname(lower).slice(1).toUpperCase();
-    const unzipped = unzipSync(new Uint8Array(raw));
-    const keys = Object.keys(unzipped);
-    if (keys.length > MAX_ARCHIVE_ENTRIES) {
+    const streamed = streamZipEntries(new Uint8Array(raw), false);
+    totalUncompressedBytes = streamed.totalUncompressedBytes;
+    pathTraversalBlocked += streamed.skippedUnsafe;
+    if (streamed.entryLimitExceeded) {
       bombRisk = true;
-      notes.push(`Archive exceeds entry cap (${MAX_ARCHIVE_ENTRIES}); truncated listing.`);
+      notes.push(`Archive exceeds entry cap (${MAX_ARCHIVE_ENTRIES}); remaining entries were not decompressed.`);
     }
-    const validItems: { key: string; data: Uint8Array; isDirectory: boolean }[] = [];
-    for (const key of keys.slice(0, MAX_ARCHIVE_ENTRIES)) {
-      if (!isSafeArchiveEntryPath(key)) {
-        pathTraversalBlocked += 1;
-        continue;
-      }
-      const data = unzipped[key];
-      const isDirectory = key.endsWith('/');
-      totalUncompressedBytes += data.byteLength;
-      if (totalUncompressedBytes > MAX_UNCOMPRESSED_BYTES) {
-        bombRisk = true;
-        notes.push(`Uncompressed payload exceeds ${MAX_UNCOMPRESSED_BYTES / (1024 * 1024)}MB safety threshold.`);
-        break;
-      }
-      validItems.push({ key, data, isDirectory });
-    }
-    const overallRatio = totalUncompressedBytes > 0 ? Math.max(0, Math.round((1 - raw.length / totalUncompressedBytes) * 100)) : 0;
-    const scaleFactor = totalUncompressedBytes > 0 ? raw.length / totalUncompressedBytes : 1;
-    for (const { key, data, isDirectory } of validItems) {
+    for (const { key, size, compressedSize, isDirectory } of streamed.entries) {
       entries.push({
         path: key,
         name: path.basename(key.replace(/\/$/, '')) || key,
         isDirectory,
-        size: data.byteLength,
-        compressedSize: isDirectory ? 0 : Math.min(data.byteLength, Math.round(data.byteLength * scaleFactor)),
-        compressionRatio: isDirectory ? 0 : overallRatio,
+        size,
+        compressedSize: isDirectory ? 0 : compressedSize,
+        compressionRatio: isDirectory || size === 0 ? 0 : Math.max(0, Math.round((1 - compressedSize / size) * 100)),
       });
     }
   } else {
@@ -208,11 +304,12 @@ export async function extractArchive(archiveRelPath: string, destDirRelPath: str
       skippedUnsafe += 1;
       return;
     }
+    const safeTargetAbs = resolveSafePath(toRelativeWorkspacePath(targetAbs));
     if (isDirectory) {
-      await fs.mkdir(targetAbs, { recursive: true });
+      await fs.mkdir(safeTargetAbs, { recursive: true });
     } else {
-      await fs.mkdir(path.dirname(targetAbs), { recursive: true });
-      await fs.writeFile(targetAbs, data);
+      await fs.mkdir(path.dirname(safeTargetAbs), { recursive: true });
+      await fs.writeFile(safeTargetAbs, data);
       extractedFiles += 1;
     }
   };
@@ -238,9 +335,13 @@ export async function extractArchive(archiveRelPath: string, destDirRelPath: str
     lower.endsWith('.apks') ||
     lower.endsWith('.xapk')
   ) {
-    const unzipped = unzipSync(new Uint8Array(raw));
-    for (const [entryPath, data] of Object.entries(unzipped)) {
-      await writeSafeEntry(entryPath, data, entryPath.endsWith('/'));
+    const streamed = streamZipEntries(new Uint8Array(raw), true);
+    if (streamed.entryLimitExceeded) {
+      throw new Error(`Archive exceeds entry cap (${MAX_ARCHIVE_ENTRIES}).`);
+    }
+    skippedUnsafe += streamed.skippedUnsafe;
+    for (const entry of streamed.entries) {
+      await writeSafeEntry(entry.key, entry.data ?? new Uint8Array(0), entry.isDirectory);
     }
   } else {
     throw new Error(`Archive format "${path.extname(lower) || 'unknown'}" is not supported for extraction in this runtime.`);
@@ -257,26 +358,46 @@ export async function createZipArchive(sourceRelPaths: string[], outputArchiveRe
   const absOut = resolveSafePath(outputArchiveRelPath);
   const zipPayload: Zippable = {};
   let fileCount = 0;
+  let entryCount = 0;
+  let totalSourceBytes = 0;
 
-  async function addPath(absPath: string, zipPrefix: string): Promise<void> {
-    const st = await fs.stat(absPath);
+  async function addPath(absPath: string, zipPrefix: string, isRoot = false): Promise<void> {
+    if (path.resolve(absPath) === absOut) return;
+    const st = await fs.lstat(absPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Archive creation does not follow symbolic link "${toRelativeWorkspacePath(absPath)}".`);
+    }
     if (st.isDirectory()) {
+      if (!isRoot && ++entryCount > MAX_ARCHIVE_ENTRIES) {
+        throw new Error(`Archive creation exceeds the ${MAX_ARCHIVE_ENTRIES} entry limit.`);
+      }
       const items = await fs.readdir(absPath, { withFileTypes: true });
       for (const item of items) {
         await addPath(path.join(absPath, item.name), zipPrefix ? `${zipPrefix}/${item.name}` : item.name);
       }
-    } else {
-      if (fileCount >= MAX_ARCHIVE_ENTRIES) throw new Error('Too many files for archive creation');
-      const data = await fs.readFile(absPath);
-      zipPayload[zipPrefix] = [new Uint8Array(data), { level: compressionLevel }];
-      fileCount += 1;
+      return;
     }
+    if (!st.isFile()) {
+      throw new Error(`Archive creation does not support non-regular file "${toRelativeWorkspacePath(absPath)}".`);
+    }
+    if (++entryCount > MAX_ARCHIVE_ENTRIES) {
+      throw new Error(`Archive creation exceeds the ${MAX_ARCHIVE_ENTRIES} entry limit.`);
+    }
+    if (st.size > MAX_UNCOMPRESSED_BYTES - totalSourceBytes) {
+      throw new Error(`Archive source payload exceeds the ${MAX_UNCOMPRESSED_BYTES / (1024 * 1024)} MB safety limit.`);
+    }
+    const data = await fs.readFile(absPath);
+    if (data.byteLength > MAX_UNCOMPRESSED_BYTES - totalSourceBytes) {
+      throw new Error(`Archive source payload exceeds the ${MAX_UNCOMPRESSED_BYTES / (1024 * 1024)} MB safety limit.`);
+    }
+    totalSourceBytes += data.byteLength;
+    zipPayload[zipPrefix] = [new Uint8Array(data), { level: compressionLevel }];
+    fileCount += 1;
   }
 
   for (const rel of sourceRelPaths) {
     const absSrc = resolveSafePath(rel);
-    const base = path.basename(absSrc);
-    await addPath(absSrc, base);
+    await addPath(absSrc, path.basename(absSrc), true);
   }
 
   const zipped = zipSync(zipPayload);
