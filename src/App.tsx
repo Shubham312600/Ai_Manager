@@ -402,12 +402,14 @@ export default function App() {
     try {
       const res = await connectGoogleDrive();
       if (res) {
-        setUser(res.user);
+        if (res.user) {
+          setUser(res.user);
+        }
         setDriveToken(res.accessToken);
-        notify('Google Drive connected for this session');
+        notify('Google Workspace (Drive & Gmail) connected for this session');
       }
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Google Drive authorization failed', 'error');
+      notify(err instanceof Error ? err.message : 'Google Workspace authorization failed', 'error');
     }
   }, [notify]);
 

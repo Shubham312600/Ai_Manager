@@ -1,6 +1,8 @@
 import express from 'express';
 import multer from 'multer';
 import path from 'node:path';
+import os from 'node:os';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import { createServer as createViteServer } from 'vite';
 import { createTwoFilesPatch } from 'diff';
@@ -108,10 +110,38 @@ app.use('/api', (req, res, next) => {
 
 app.use(express.json({ limit: '15mb' }));
 
+const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+const UPLOAD_TMP_DIR = path.join(os.tmpdir(), 'ai-manager-uploads');
+fsSync.mkdirSync(UPLOAD_TMP_DIR, { recursive: true });
+
 const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 80 * 1024 * 1024 },
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fsSync.mkdirSync(UPLOAD_TMP_DIR, { recursive: true });
+      cb(null, UPLOAD_TMP_DIR);
+    },
+    filename: (_req, file, cb) => {
+      const safe = path.basename(file.originalname || 'upload.bin').replace(/[^a-zA-Z0-9._-]/g, '_');
+      cb(null, `${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${safe}`);
+    },
+  }),
+  limits: { fileSize: MAX_UPLOAD_BYTES },
 });
+
+async function moveUploadedFile(tmpPath: string, destAbs: string): Promise<void> {
+  await fs.mkdir(path.dirname(destAbs), { recursive: true });
+  try {
+    await fs.rename(tmpPath, destAbs);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EXDEV') {
+      await fs.copyFile(tmpPath, destAbs);
+      await fs.unlink(tmpPath).catch(() => {});
+    } else {
+      throw err;
+    }
+  }
+}
 
 function handleApiError(res: express.Response, err: unknown, status = 400) {
   const message = err instanceof Error ? err.message : String(err);
@@ -286,15 +316,16 @@ app.post('/api/files/compare', async (req, res) => {
 });
 
 app.post('/api/files/upload', upload.single('file'), async (req, res) => {
+  const tmpPath = req.file?.path;
   try {
-    if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+    if (!req.file || !tmpPath) return res.status(400).json({ error: 'No file uploaded' });
     const targetDir = String(req.body.targetDir ?? 'projects');
     const safeName = path.basename(req.file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_');
     const destAbs = resolveSafePath(path.posix.join(targetDir, safeName));
-    await fs.mkdir(path.dirname(destAbs), { recursive: true });
-    await fs.writeFile(destAbs, req.file.buffer);
+    await moveUploadedFile(tmpPath, destAbs);
     res.json({ path: toRelativeWorkspacePath(destAbs), size: req.file.size });
   } catch (err) {
+    if (tmpPath) await fs.unlink(tmpPath).catch(() => {});
     handleApiError(res, err);
   }
 });
@@ -453,17 +484,19 @@ app.get('/api/apk/list', async (_req, res) => {
 });
 
 app.post('/api/apk/upload', upload.single('apk'), async (req, res) => {
+  const tmpPath = req.file?.path;
   try {
-    if (!req.file) return res.status(400).json({ error: 'No APK file uploaded' });
+    if (!req.file || !tmpPath) return res.status(400).json({ error: 'No APK file uploaded' });
     await ensureWorkspaceInitialized();
     const safeName = path.basename(req.file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_');
-    const finalName = safeName.toLowerCase().endsWith('.apk') ? safeName : `${safeName}.apk`;
+    const finalName = /\.(apk|apks|xapk)$/i.test(safeName) ? safeName : `${safeName}.apk`;
     const destAbs = path.join(APKS_DIR, finalName);
-    await fs.writeFile(destAbs, req.file.buffer);
+    await moveUploadedFile(tmpPath, destAbs);
     const rel = toRelativeWorkspacePath(destAbs);
     const report = await analyzeApkFile(rel);
     res.json({ path: rel, report });
   } catch (err) {
+    if (tmpPath) await fs.unlink(tmpPath).catch(() => {});
     handleApiError(res, err);
   }
 });
@@ -697,9 +730,11 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`AI Manager workstation listening on http://localhost:${PORT}`);
   });
+  httpServer.requestTimeout = 0;
+  httpServer.headersTimeout = 120_000;
 }
 
 startServer().catch((err) => {

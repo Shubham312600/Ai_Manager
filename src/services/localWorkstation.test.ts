@@ -63,7 +63,7 @@ test('localWorkstation supports file CRUD, recycle bin, checkpoints, archives, J
   assert.ok(localWorkstation.listFiles('projects').entries.some((e) => e.name === 'restored'));
 });
 
-test('localWorkstation inspects and repackages a user-uploaded APK locally', () => {
+test('localWorkstation inspects and repackages a user-uploaded APK locally', async () => {
   resetLocalWorkstationForTests();
   const encoder = new TextEncoder();
   const apkBytes = zipSync({
@@ -75,15 +75,23 @@ test('localWorkstation inspects and repackages a user-uploaded APK locally', () 
     ),
   });
   const saved = localWorkstation.saveUploadedBytes('realapp.apk', apkBytes, 'apks');
-  const { report } = localWorkstation.analyzeApk(saved.path);
+  const { report } = await localWorkstation.analyzeApk(saved.path);
   assert.equal(report.manifest.packageName, 'com.user.realapp');
   assert.equal(report.layouts.length, 1);
 
-  const rebuilt = localWorkstation.repackageApk(report.id, [
+  const rebuilt = await localWorkstation.repackageApk(report.id, [
     { entryPath: 'assets/note.txt', content: 'rebuilt' },
   ]);
   assert.ok(rebuilt.outputPath.startsWith('apks/realapp_rebuilt_'));
   assert.ok(rebuilt.size > 100);
+
+  // Verify File-backed uploadApk uses Blob random-access path
+  const fileBuf = new Uint8Array(apkBytes.byteLength);
+  fileBuf.set(apkBytes);
+  const apkFile = new File([fileBuf.buffer], 'uploaded_game.apk', { type: 'application/octet-stream' });
+  const uploaded = await localWorkstation.uploadApk(apkFile);
+  assert.equal(uploaded.path, 'apks/uploaded_game.apk');
+  assert.equal(uploaded.report.manifest.packageName, 'com.user.realapp');
 });
 
 test('isAiStudioPreviewUrl accurately identifies AI Studio auth-proxied preview URLs', () => {

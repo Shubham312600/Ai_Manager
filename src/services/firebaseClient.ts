@@ -1,4 +1,4 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { initializeApp } from 'firebase/app';
 import {
   createUserWithEmailAndPassword,
@@ -43,11 +43,27 @@ export const WORKSPACE_SCOPES = [
 
 export const DRIVE_SCOPES = WORKSPACE_SCOPES;
 
+interface GoogleWorkspaceAuthPluginInterface {
+  authorizeWorkspace(options: { scopes: string[] }): Promise<{ accessToken: string; grantedScopes?: string[] }>;
+  getSigningSha1(): Promise<{ packageName: string; sha1: string }>;
+}
+
+const GoogleWorkspaceAuth = registerPlugin<GoogleWorkspaceAuthPluginInterface>('GoogleWorkspaceAuth');
+
 export function isNativeCapacitorApp(): boolean {
   try {
     return Capacitor.isNativePlatform();
   } catch {
     return false;
+  }
+}
+
+export async function getNativeAndroidSigningInfo(): Promise<{ packageName: string; sha1: string } | null> {
+  if (!isNativeCapacitorApp()) return null;
+  try {
+    return await GoogleWorkspaceAuth.getSigningSha1();
+  } catch {
+    return { packageName: 'com.aimanager.workstation', sha1: 'Rebuild APK to read signing SHA-1' };
   }
 }
 
@@ -247,12 +263,27 @@ export async function sendPasswordReset(email: string): Promise<void> {
 /**
  * Explicit Google Workspace authorization requesting Drive, Picker, and Gmail scopes,
  * caching the OAuth access token strictly in memory.
+ * On Android APK builds, invokes the native Google Play Services AuthorizationClient
+ * instead of an embedded WebView popup (which Google permanently blocks).
  */
-export async function connectGoogleWorkspace(): Promise<{ user: User; accessToken: string } | null> {
+export async function connectGoogleWorkspace(): Promise<{ user: User | null; accessToken: string } | null> {
   if (isNativeCapacitorApp()) {
-    throw new Error(
-      'Google Workspace OAuth popups require opening the deployed web app in Chrome or a desktop browser.',
-    );
+    try {
+      const nativeResult = await GoogleWorkspaceAuth.authorizeWorkspace({ scopes: WORKSPACE_SCOPES });
+      if (!nativeResult?.accessToken) {
+        throw new Error('Google Play Services authorization completed, but no access token was returned.');
+      }
+      cachedWorkspaceAccessToken = nativeResult.accessToken;
+      return { user: auth.currentUser, accessToken: cachedWorkspaceAccessToken };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      if (msg.includes('UNIMPLEMENTED') || msg.includes('not implemented')) {
+        throw new Error(
+          'Install the latest rebuilt Android APK to enable native Google Play Services Workspace sign-in.',
+        );
+      }
+      throw new Error(msg || 'Native Android Google Workspace authorization failed.');
+    }
   }
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });

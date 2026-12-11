@@ -217,7 +217,10 @@ jobs:
           cp "$SRC_APK" "release-artifacts/${OUT_NAME}"
 
           echo "Verifying APK signing certificate and package integrity..."
-          apksigner verify --verbose --print-certs "release-artifacts/${OUT_NAME}"
+          CERT_OUT=$(apksigner verify --verbose --print-certs "release-artifacts/${OUT_NAME}")
+          echo "$CERT_OUT"
+          CERT_SHA1_RAW=$(echo "$CERT_OUT" | grep -m1 "Signer #1 certificate SHA-1 digest:" | awk '{print $NF}' | tr '[:lower:]' '[:upper:]' || true)
+          CERT_SHA1_COLON=$(echo "$CERT_SHA1_RAW" | sed 's/\(..\)/\1:/g; s/:$//' || true)
           zipalign -c 4 "release-artifacts/${OUT_NAME}" || true
 
           (cd release-artifacts && sha256sum "${OUT_NAME}" > SHA256SUMS.txt)
@@ -225,6 +228,7 @@ jobs:
           echo "apk_path=release-artifacts/${OUT_NAME}" >> "$GITHUB_OUTPUT"
           echo "apk_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
           echo "apk_sha256=${SHA256_VAL}" >> "$GITHUB_OUTPUT"
+          echo "cert_sha1=${CERT_SHA1_COLON}" >> "$GITHUB_OUTPUT"
           ls -lh release-artifacts/
 
       - name: Upload APK build artifact
@@ -244,6 +248,7 @@ jobs:
           APK_PATH: ${{ steps.pkg.outputs.apk_path }}
           APK_NAME: ${{ steps.pkg.outputs.apk_name }}
           APK_SHA256: ${{ steps.pkg.outputs.apk_sha256 }}
+          CERT_SHA1: ${{ steps.pkg.outputs.cert_sha1 }}
           SIGNED_RELEASE: ${{ steps.meta.outputs.signed_release }}
         run: |
           set -euo pipefail
@@ -268,10 +273,11 @@ jobs:
 
           - **Build variant:** ${BUILD_VARIANT}
           - **Commit:** \`${SHORT_SHA}\`
-          - **SHA-256:** \`${APK_SHA256}\` (also attached in \`SHA256SUMS.txt\`)
-          - **Connect to your backend server:** Open **Settings → Backend Server URL** inside the app to connect the Android APK to your deployed AI Manager server (optional; defaults to same-origin when opened in a browser).
+          - **APK SHA-256:** \`${APK_SHA256}\` (also attached in \`SHA256SUMS.txt\`)
+          - **Signing Certificate SHA-1 (for Android Google Workspace OAuth):** \`${CERT_SHA1:-Check Settings in app}\`
+          - **On-Device Standalone Mode:** Works out of the box without a backend server URL. Supports uploading and reverse-engineering APKs up to **2 GB** directly on-device.
           - **Theme support:** Switch between **Dark**, **Light**, and **System** themes anytime from the top bar or Settings.
-          - **Upgrading from an older build:** If Android reports *"App not installed as package appears to be invalid"*, uninstall the previous build once before installing this APK (older builds used an ephemeral debug key; new builds cache a consistent signing key).
+          - **Upgrading from an older build:** If Android reports *"App not installed as package appears to be invalid"*, uninstall the previous build once before installing this APK.
           EOF
 
           TAG_PUSHED="false"

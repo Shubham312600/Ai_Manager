@@ -1,5 +1,16 @@
 import { createTwoFilesPatch } from 'diff';
 import { unzipSync, zipSync, type Zippable } from 'fflate';
+import {
+  blobToRandomAccessSource,
+  bufferToRandomAccessSource,
+  computeFastArchiveFingerprint,
+  extractZipEntry,
+  MAX_APK_SIZE_BYTES,
+  readZipCentralDirectory,
+  type RandomAccessSource,
+  type StreamingZipEntry,
+} from '../utils/streamingZip';
+import { clearMemoryBlobCache, getLargeBlob, storeLargeBlob } from './apkBlobStore';
 import type {
   ApkAnalysisReport,
   ApkDexClassInfo,
@@ -23,13 +34,15 @@ import type {
 
 const STORAGE_KEY = 'ai_manager_local_workstation_v2';
 const MAX_STORAGE_BYTES = 4_500_000;
+const BLOB_STORE_THRESHOLD_BYTES = 1_000_000; // Store files > 1 MB (and all APKs) in IndexedDB instead of localStorage
 
 interface LocalFsNode {
   path: string;
   isDirectory: boolean;
-  /** UTF-8 string for text files, or base64 string when isBinary === true */
+  /** UTF-8 string for text files, or base64 string when isBinary === true (empty when storedInBlobDb === true) */
   content: string;
   isBinary: boolean;
+  storedInBlobDb?: boolean;
   size: number;
   createdAt: string;
   modifiedAt: string;
@@ -168,7 +181,7 @@ function createEmptyState(): LocalWorkstationState {
 }
 
 let memoryState: LocalWorkstationState | null = null;
-const analyzedLocalApks = new Map<string, { report: ApkAnalysisReport; zipEntries: Record<string, Uint8Array> }>();
+const analyzedLocalApks = new Map<string, { report: ApkAnalysisReport; apkPath: string }>();
 
 function loadState(): LocalWorkstationState {
   if (memoryState) return memoryState;
@@ -212,6 +225,7 @@ function persistState(state: LocalWorkstationState): void {
 export function resetLocalWorkstationForTests(): void {
   memoryState = createEmptyState();
   analyzedLocalApks.clear();
+  clearMemoryBlobCache();
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(STORAGE_KEY);
@@ -974,6 +988,31 @@ export const localWorkstation = {
   },
 
   async uploadFile(file: File, targetDir = 'projects') {
+    if (file.size > MAX_APK_SIZE_BYTES) {
+      throw new Error('File exceeds the 2 GB maximum upload limit.');
+    }
+    const dir = normalizePath(targetDir) || 'projects';
+    const safeName = file.name.replace(/[/\\]/g, '_').trim() || 'uploaded_file.bin';
+    const isApkLike = /\.(apk|apks|xapk)$/i.test(safeName);
+    if (file.size > BLOB_STORE_THRESHOLD_BYTES || isApkLike) {
+      const state = loadState();
+      ensureDir(state, dir);
+      const fullPath = `${dir}/${safeName}`;
+      await storeLargeBlob(fullPath, file);
+      const now = new Date().toISOString();
+      state.nodes[fullPath] = {
+        path: fullPath,
+        isDirectory: false,
+        isBinary: true,
+        storedInBlobDb: true,
+        content: '',
+        size: file.size,
+        createdAt: state.nodes[fullPath]?.createdAt ?? now,
+        modifiedAt: now,
+      };
+      persistState(state);
+      return { path: fullPath, size: file.size };
+    }
     const buf = new Uint8Array(await file.arrayBuffer());
     return localWorkstation.saveUploadedBytes(file.name, buf, targetDir);
   },
@@ -1261,7 +1300,7 @@ export const localWorkstation = {
   listApks() {
     const state = loadState();
     const apks = Object.values(state.nodes)
-      .filter((n) => !n.isDirectory && n.path.toLowerCase().endsWith('.apk'))
+      .filter((n) => !n.isDirectory && /\.(apk|apks|xapk)$/i.test(n.path))
       .map((n) => ({
         path: n.path,
         name: baseName(n.path),
@@ -1273,22 +1312,69 @@ export const localWorkstation = {
   },
 
   async uploadApk(file: File) {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const saved = localWorkstation.saveUploadedBytes(file.name, bytes, 'apks');
-    const { report } = localWorkstation.analyzeApk(saved.path);
-    return { path: saved.path, report };
+    if (file.size > MAX_APK_SIZE_BYTES) {
+      throw new Error('APK exceeds the 2 GB maximum upload limit.');
+    }
+    const state = loadState();
+    ensureDir(state, 'apks');
+    const rawName = file.name.replace(/[/\\]/g, '_').trim() || 'uploaded.apk';
+    const finalName = /\.(apk|apks|xapk)$/i.test(rawName) ? rawName : `${rawName}.apk`;
+    const fullPath = `apks/${finalName}`;
+
+    await storeLargeBlob(fullPath, file);
+    const now = new Date().toISOString();
+    state.nodes[fullPath] = {
+      path: fullPath,
+      isDirectory: false,
+      isBinary: true,
+      storedInBlobDb: true,
+      content: '',
+      size: file.size,
+      createdAt: state.nodes[fullPath]?.createdAt ?? now,
+      modifiedAt: now,
+    };
+    persistState(state);
+
+    const { report } = await localWorkstation.analyzeApk(fullPath);
+    return { path: fullPath, report };
   },
 
-  analyzeApk(apkPath: string): { report: ApkAnalysisReport } {
+  async analyzeApk(apkPath: string): Promise<{ report: ApkAnalysisReport }> {
     const norm = normalizePath(apkPath);
-    const bytes = localWorkstation.readFileBytes(norm);
-    const entriesMap = unzipSync(bytes);
-    const id = `apk_${fnv1aHex(bytes)}`;
+    const state = loadState();
+    const node = state.nodes[norm];
+    if (!node || node.isDirectory) {
+      throw new Error(`APK not found: "${apkPath}"`);
+    }
 
-    const manifestBytes = entriesMap['AndroidManifest.xml'];
-    const decodedManifest = manifestBytes
-      ? decodeAxmlMinimal(manifestBytes)
-      : { xml: '<!-- AndroidManifest.xml not found in archive -->', sourceKind: 'plain-xml' as const };
+    let source: RandomAccessSource;
+    const blob = await getLargeBlob(norm);
+    if (blob) {
+      source = blobToRandomAccessSource(blob);
+    } else if (!node.storedInBlobDb) {
+      source = bufferToRandomAccessSource(localWorkstation.readFileBytes(norm));
+    } else {
+      throw new Error('APK binary handle is no longer cached in browser storage. Please re-import the APK from your device.');
+    }
+
+    const zipEntries = await readZipCentralDirectory(source);
+    const entryMap = new Map<string, StreamingZipEntry>();
+    for (const e of zipEntries) {
+      entryMap.set(e.name, e);
+    }
+
+    const fingerprint = await computeFastArchiveFingerprint(source);
+    const id = `apk_${fingerprint.slice(0, 12)}`;
+    const limitations: string[] = [
+      'Running in On-Device Standalone Mode: binary AXML, ZIP Central Directory, and DEX class metadata are parsed locally using zero-OOM random-access slicing (supports APKs up to 2 GB).',
+    ];
+
+    const manifestMeta = entryMap.get('AndroidManifest.xml');
+    if (!manifestMeta) {
+      throw new Error('Archive does not contain AndroidManifest.xml — not a valid Android APK.');
+    }
+    const manifestBytes = await extractZipEntry(source, manifestMeta, 16 * 1024 * 1024);
+    const decodedManifest = decodeAxmlMinimal(manifestBytes);
     const manifestAttrs = parseXmlAttributes(decodedManifest.xml.match(/<manifest[^>]*>/)?.[0] ?? '');
     const appAttrs = parseXmlAttributes(decodedManifest.xml.match(/<application[^>]*>/)?.[0] ?? '');
     const sdkAttrs = parseXmlAttributes(decodedManifest.xml.match(/<uses-sdk[^>]*>/)?.[0] ?? '');
@@ -1315,39 +1401,69 @@ export const localWorkstation = {
     );
 
     const layouts: ApkLayoutScreen[] = [];
-    for (const [entryName, data] of Object.entries(entriesMap)) {
-      if (entryName.startsWith('res/layout') && entryName.endsWith('.xml')) {
+    const layoutMetas = zipEntries
+      .filter((e) => !e.isDirectory && /^res\/layout[^/]*\/.+\.xml$/i.test(e.name))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .slice(0, 30);
+
+    for (const meta of layoutMetas) {
+      try {
+        const data = await extractZipEntry(source, meta, 4 * 1024 * 1024);
         const decoded = decodeAxmlMinimal(data);
-        const screenName = baseName(entryName).replace(/\.xml$/i, '');
+        const screenName = baseName(meta.name).replace(/\.xml$/i, '');
         layouts.push({
-          layoutFile: entryName,
+          layoutFile: meta.name,
           screenName,
           linkedActivity: activities[0]?.name ?? null,
           rootNode: parseXmlToLayoutTree(decoded.xml),
           rawXml: decoded.xml,
         });
+      } catch {
+        // Skip unreadable layout
       }
     }
 
     const dexFiles: ApkAnalysisReport['dexFiles'] = [];
-    for (const [entryName, data] of Object.entries(entriesMap)) {
-      if (/^classes\d*\.dex$/i.test(entryName)) {
-        dexFiles.push(parseDexMinimal(entryName, data));
+    const dexMetas = zipEntries
+      .filter((e) => !e.isDirectory && /^classes\d*\.dex$/i.test(e.name))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .slice(0, 24);
+
+    for (const meta of dexMetas) {
+      try {
+        const data = await extractZipEntry(source, meta, 48 * 1024 * 1024);
+        dexFiles.push(parseDexMinimal(meta.name, data));
+      } catch (err) {
+        limitations.push(`Could not parse ${meta.name}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
-    const nativeLibraries = Object.keys(entriesMap).filter((k) => k.startsWith('lib/') && k.endsWith('.so'));
+    const allNames = zipEntries.map((e) => e.name);
+    const nativeLibraries = allNames.filter((k) => k.startsWith('lib/') && k.endsWith('.so'));
     const architectures = Array.from(
       new Set(nativeLibraries.map((p) => p.split('/')[1]).filter(Boolean)),
     );
-    const certFiles = Object.keys(entriesMap).filter((k) => k.startsWith('META-INF/') && /\.(RSA|DSA|EC|SF)$/i.test(k));
-    const entries: ArchiveEntryInfo[] = Object.entries(entriesMap).map(([p, d]) => ({
-      path: p,
-      name: baseName(p.replace(/\/$/, '')),
-      isDirectory: p.endsWith('/'),
-      size: d.length,
-      compressedSize: Math.max(1, Math.round(d.length * 0.65)),
-      compressionRatio: d.length > 0 ? 35 : 0,
+    const certMetas = zipEntries.filter((e) => e.name.startsWith('META-INF/') && /\.(RSA|DSA|EC|SF)$/i.test(e.name));
+    let certFp: string | null = null;
+    if (certMetas[0]) {
+      try {
+        const certBytes = await extractZipEntry(source, certMetas[0], 4 * 1024 * 1024);
+        certFp = fnv1aHex(certBytes);
+      } catch {
+        certFp = null;
+      }
+    }
+
+    const entries: ArchiveEntryInfo[] = zipEntries.map((e) => ({
+      path: e.name,
+      name: baseName(e.name.replace(/\/$/, '')) || e.name,
+      isDirectory: e.isDirectory,
+      size: e.uncompressedSize,
+      compressedSize: e.compressedSize,
+      compressionRatio:
+        e.uncompressedSize > 0
+          ? Math.max(0, Math.round((1 - e.compressedSize / e.uncompressedSize) * 100))
+          : 0,
     }));
     const resources: ApkResourceEntry[] = [];
 
@@ -1356,8 +1472,8 @@ export const localWorkstation = {
       fileName: baseName(norm),
       originalPath: norm,
       workingCopyPath: norm,
-      fileSize: bytes.length,
-      sha256: fnv1aHex(bytes),
+      fileSize: source.size,
+      sha256: fingerprint,
       analyzedAt: new Date().toISOString(),
       manifest: {
         packageName: manifestAttrs.package || 'unknown.package',
@@ -1382,20 +1498,25 @@ export const localWorkstation = {
       resources,
       layouts,
       certificate: {
-        present: certFiles.length > 0,
-        signatureScheme: certFiles.some((f) => f.endsWith('.RSA')) ? 'JAR / v1 (RSA)' : certFiles.length > 0 ? 'JAR / v1' : 'Unsigned / v2+',
-        signerEntry: certFiles[0] ?? null,
-        sha256Fingerprint: certFiles[0] ? fnv1aHex(entriesMap[certFiles[0]]) : null,
-        subjectSummary: certFiles.length > 0 ? `Detected ${certFiles.join(', ')}` : 'No V1 META-INF signature block detected.',
+        present: certMetas.length > 0,
+        signatureScheme: certMetas.some((f) => f.name.endsWith('.RSA'))
+          ? 'JAR / v1 (RSA)'
+          : certMetas.length > 0
+            ? 'JAR / v1'
+            : 'Unsigned / v2+',
+        signerEntry: certMetas[0]?.name ?? null,
+        sha256Fingerprint: certFp,
+        subjectSummary:
+          certMetas.length > 0
+            ? `Detected ${certMetas.map((m) => m.name).join(', ')}`
+            : 'No V1 META-INF signature block detected.',
         note: 'Parsed locally in On-Device Mode.',
       },
-      limitations: [
-        'Running in On-Device Standalone Mode: binary AXML, ZIP entries, and DEX class metadata are parsed locally.',
-      ],
+      limitations,
       obfuscationDetected: false,
     };
 
-    analyzedLocalApks.set(id, { report, zipEntries: entriesMap });
+    analyzedLocalApks.set(id, { report, apkPath: norm });
     return { report };
   },
 
@@ -1474,15 +1595,30 @@ export const localWorkstation = {
     };
   },
 
-  repackageApk(
+  async repackageApk(
     apkId: string,
     modifications: { entryPath: string; content: string; encoding?: 'utf8' | 'axml' }[],
     signerAlias = 'aimanager-dev-key',
   ) {
     const cached = analyzedLocalApks.get(apkId);
     if (!cached) throw new Error('Analyzed APK session not found. Re-select the APK first.');
+
+    let rawBytes: Uint8Array;
+    const blob = await getLargeBlob(cached.apkPath);
+    if (blob) {
+      if (blob.size > 64 * 1024 * 1024) {
+        throw new Error(
+          `This APK is ${Math.round(blob.size / (1024 * 1024))} MB. Full reverse-engineering inspection supports up to 2 GB on-device, while in-memory ZIP repackaging supports APKs up to 64 MB in WebView.`,
+        );
+      }
+      rawBytes = new Uint8Array(await blob.arrayBuffer());
+    } else {
+      rawBytes = localWorkstation.readFileBytes(cached.apkPath);
+    }
+
+    const entriesMap = unzipSync(rawBytes);
     const nextZip: Zippable = {};
-    for (const [k, v] of Object.entries(cached.zipEntries)) {
+    for (const [k, v] of Object.entries(entriesMap)) {
       nextZip[k] = v;
     }
     const compiledEntries: string[] = [];
@@ -1494,16 +1630,21 @@ export const localWorkstation = {
     }
 
     const rebuilt = zipSync(nextZip, { level: 6 });
-    const base = cached.report.fileName.replace(/\.apk$/i, '');
+    const base = cached.report.fileName.replace(/\.(apk|apks|xapk)$/i, '');
     const outputPath = `apks/${base}_rebuilt_${Date.now()}.apk`;
     const state = loadState();
     ensureDir(state, 'apks');
     const now = new Date().toISOString();
+    const copyBuf = new Uint8Array(rebuilt.byteLength);
+    copyBuf.set(rebuilt);
+    const rebuiltBlob = new Blob([copyBuf.buffer], { type: 'application/vnd.android.package-archive' });
+    await storeLargeBlob(outputPath, rebuiltBlob);
     state.nodes[outputPath] = {
       path: outputPath,
       isDirectory: false,
       isBinary: true,
-      content: bytesToBase64(rebuilt),
+      storedInBlobDb: true,
+      content: '',
       size: rebuilt.length,
       createdAt: now,
       modifiedAt: now,

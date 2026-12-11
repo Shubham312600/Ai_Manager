@@ -1,8 +1,15 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { unzipSync, zipSync, type Zippable } from 'fflate';
 import { APKS_DIR, WORKING_COPIES_DIR, ensureWorkspaceInitialized, resolveSafePath, toRelativeWorkspacePath } from './workspaceFs.ts';
+import {
+  extractZipEntry,
+  readZipCentralDirectory,
+  type RandomAccessSource,
+  type StreamingZipEntry,
+} from '../../src/utils/streamingZip.ts';
 import type {
   ApkAnalysisReport,
   ApkCertificateInfo,
@@ -905,166 +912,229 @@ export async function listWorkspaceApks(): Promise<{ path: string; name: string;
   return apks.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
 }
 
+async function streamFileSha256(absPath: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fsSync.createReadStream(absPath, { highWaterMark: 256 * 1024 });
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
 export async function analyzeApkFile(relativeApkPath: string): Promise<ApkAnalysisReport> {
   const absPath = resolveSafePath(relativeApkPath);
-  const raw = await fs.readFile(absPath);
-  const sha256 = crypto.createHash('sha256').update(raw).digest('hex');
+  const stat = await fs.stat(absPath);
+  const sha256 = await streamFileSha256(absPath);
   const apkId = `apk_${sha256.slice(0, 12)}`;
 
-  // Preserve original and create isolated working copy
+  // Preserve original and create isolated working copy (skip eager disk duplication for APKs > 128 MB)
   const workingCopyDir = path.join(WORKING_COPIES_DIR, apkId);
   await fs.mkdir(workingCopyDir, { recursive: true });
   const workingCopyApkPath = path.join(workingCopyDir, path.basename(absPath));
-  try {
-    await fs.access(workingCopyApkPath);
-  } catch {
-    await fs.copyFile(absPath, workingCopyApkPath);
-  }
-
-  const unzipped = unzipSync(new Uint8Array(raw));
-  const entryNames = Object.keys(unzipped);
-  const entries: ArchiveEntryInfo[] = entryNames.map((k) => ({
-    path: k,
-    name: path.basename(k.replace(/\/$/, '')) || k,
-    isDirectory: k.endsWith('/'),
-    size: unzipped[k].byteLength,
-    compressedSize: unzipped[k].byteLength,
-    compressionRatio: 0,
-  }));
-
-  // 1. Parse ARSC resources first so AXML can resolve resource IDs!
-  let resources: ApkResourceEntry[] = [];
-  if (unzipped['resources.arsc']) {
-    resources = parseArscResources(Buffer.from(unzipped['resources.arsc']));
-  }
-  const resourceLookup = new Map<string, string>();
-  for (const r of resources) {
-    resourceLookup.set(r.idHex.toLowerCase(), `@${r.type}/${r.name}`);
-  }
-
-  // 2. Parse AndroidManifest.xml
-  let manifest: ApkManifestInfo;
-  if (unzipped['AndroidManifest.xml']) {
-    const manifestBuf = Buffer.from(unzipped['AndroidManifest.xml']);
-    const binary = isBinaryAxml(manifestBuf);
-    const decodedXml = binary ? decodeBinaryAxml(manifestBuf, resourceLookup) : manifestBuf.toString('utf8');
-    manifest = parseManifestInfo(decodedXml, binary ? 'decoded-axml' : 'plain-xml');
-  } else {
-    throw new Error('Archive does not contain AndroidManifest.xml — not a valid Android APK.');
-  }
-
-  // 3. Parse all DEX files (supports multidex: classes.dex, classes2.dex, ...)
-  const dexEntries = entryNames.filter((k) => /^classes\d*\.dex$/i.test(k)).sort();
-  const dexFiles: ApkAnalysisReport['dexFiles'] = [];
-  const limitations: string[] = [];
-
-  for (const dexName of dexEntries) {
+  if (stat.size <= 128 * 1024 * 1024) {
     try {
-      dexFiles.push(parseDexBinary(dexName, Buffer.from(unzipped[dexName])));
-    } catch (err) {
-      limitations.push(`Could not parse ${dexName}: ${err instanceof Error ? err.message : String(err)}`);
+      await fs.access(workingCopyApkPath);
+    } catch {
+      await fs.copyFile(absPath, workingCopyApkPath);
     }
   }
 
-  // 4. Parse layouts (res/layout/*.xml)
-  const layoutEntries = entryNames.filter((k) => /^res\/layout[^/]*\/.+\.xml$/i.test(k)).sort();
-  const layouts: ApkLayoutScreen[] = [];
-  for (const layoutFile of layoutEntries.slice(0, 30)) {
-    const lBuf = Buffer.from(unzipped[layoutFile]);
-    const decoded = isBinaryAxml(lBuf) ? decodeBinaryAxml(lBuf, resourceLookup) : lBuf.toString('utf8');
-    const baseName = path.basename(layoutFile, '.xml');
-    const matchedActivity = manifest.activities.find((a) =>
-      a.name.toLowerCase().includes(baseName.replace(/^activity_/, '').replace(/_/g, '')),
+  const fh = await fs.open(absPath, 'r');
+  try {
+    const source: RandomAccessSource = {
+      size: stat.size,
+      async readRange(offset: number, length: number): Promise<Uint8Array> {
+        const safeLen = Math.max(0, Math.min(length, stat.size - offset));
+        const buf = Buffer.allocUnsafe(safeLen);
+        let totalRead = 0;
+        while (totalRead < safeLen) {
+          const { bytesRead } = await fh.read(buf, totalRead, safeLen - totalRead, offset + totalRead);
+          if (bytesRead === 0) break;
+          totalRead += bytesRead;
+        }
+        return totalRead === safeLen ? buf : buf.subarray(0, totalRead);
+      },
+    };
+
+    const zipEntries = await readZipCentralDirectory(source);
+    const entryMap = new Map<string, StreamingZipEntry>();
+    for (const e of zipEntries) {
+      entryMap.set(e.name, e);
+    }
+    const entryNames = zipEntries.map((e) => e.name);
+
+    const readEntryBuf = async (entryName: string, maxBytes = 64 * 1024 * 1024): Promise<Buffer | null> => {
+      const meta = entryMap.get(entryName);
+      if (!meta) return null;
+      const bytes = await extractZipEntry(source, meta, maxBytes);
+      return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    };
+
+    const entries: ArchiveEntryInfo[] = zipEntries.map((e) => ({
+      path: e.name,
+      name: path.basename(e.name.replace(/\/$/, '')) || e.name,
+      isDirectory: e.isDirectory,
+      size: e.uncompressedSize,
+      compressedSize: e.compressedSize,
+      compressionRatio:
+        e.uncompressedSize > 0
+          ? Math.max(0, Math.round((1 - e.compressedSize / e.uncompressedSize) * 100))
+          : 0,
+    }));
+
+    const limitations: string[] = [];
+
+    // 1. Parse ARSC resources first so AXML can resolve resource IDs!
+    let resources: ApkResourceEntry[] = [];
+    if (entryMap.has('resources.arsc')) {
+      try {
+        const arscBuf = await readEntryBuf('resources.arsc', 96 * 1024 * 1024);
+        if (arscBuf) {
+          resources = parseArscResources(arscBuf);
+        }
+      } catch (err) {
+        limitations.push(`Could not fully parse resources.arsc: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    const resourceLookup = new Map<string, string>();
+    for (const r of resources) {
+      resourceLookup.set(r.idHex.toLowerCase(), `@${r.type}/${r.name}`);
+    }
+
+    // 2. Parse AndroidManifest.xml
+    let manifest: ApkManifestInfo;
+    const manifestBuf = await readEntryBuf('AndroidManifest.xml', 16 * 1024 * 1024);
+    if (manifestBuf) {
+      const binary = isBinaryAxml(manifestBuf);
+      const decodedXml = binary ? decodeBinaryAxml(manifestBuf, resourceLookup) : manifestBuf.toString('utf8');
+      manifest = parseManifestInfo(decodedXml, binary ? 'decoded-axml' : 'plain-xml');
+    } else {
+      throw new Error('Archive does not contain AndroidManifest.xml — not a valid Android APK.');
+    }
+
+    // 3. Parse all DEX files (supports multidex: classes.dex, classes2.dex, ...)
+    const dexEntries = entryNames.filter((k) => /^classes\d*\.dex$/i.test(k)).sort();
+    const dexFiles: ApkAnalysisReport['dexFiles'] = [];
+
+    for (const dexName of dexEntries.slice(0, 32)) {
+      try {
+        const dexBuf = await readEntryBuf(dexName, 64 * 1024 * 1024);
+        if (dexBuf) {
+          dexFiles.push(parseDexBinary(dexName, dexBuf));
+        }
+      } catch (err) {
+        limitations.push(`Could not parse ${dexName}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    // 4. Parse layouts (res/layout/*.xml)
+    const layoutEntries = entryNames.filter((k) => /^res\/layout[^/]*\/.+\.xml$/i.test(k)).sort();
+    const layouts: ApkLayoutScreen[] = [];
+    for (const layoutFile of layoutEntries.slice(0, 30)) {
+      try {
+        const lBuf = await readEntryBuf(layoutFile, 4 * 1024 * 1024);
+        if (!lBuf) continue;
+        const decoded = isBinaryAxml(lBuf) ? decodeBinaryAxml(lBuf, resourceLookup) : lBuf.toString('utf8');
+        const baseName = path.basename(layoutFile, '.xml');
+        const matchedActivity = manifest.activities.find((a) =>
+          a.name.toLowerCase().includes(baseName.replace(/^activity_/, '').replace(/_/g, '')),
+        );
+        layouts.push({
+          layoutFile,
+          screenName: baseName,
+          linkedActivity: matchedActivity?.name ?? null,
+          rawXml: decoded,
+          rootNode: parseXmlToLayoutTree(decoded),
+        });
+      } catch {
+        // Skip unreadable layout entry
+      }
+    }
+
+    const launcherActivityNames = new Set(
+      manifest.activities.filter((a) => a.isLauncher).map((a) => a.name.toLowerCase()),
     );
-    layouts.push({
-      layoutFile,
-      screenName: baseName,
-      linkedActivity: matchedActivity?.name ?? null,
-      rawXml: decoded,
-      rootNode: parseXmlToLayoutTree(decoded),
+    layouts.sort((a, b) => {
+      const score = (scr: ApkLayoutScreen) => {
+        if (scr.linkedActivity && launcherActivityNames.has(scr.linkedActivity.toLowerCase())) return 0;
+        if (scr.screenName === 'activity_main' || scr.screenName === 'main') return 1;
+        return 2;
+      };
+      const diff = score(a) - score(b);
+      return diff !== 0 ? diff : a.screenName.localeCompare(b.screenName);
     });
-  }
 
-  const launcherActivityNames = new Set(
-    manifest.activities.filter((a) => a.isLauncher).map((a) => a.name.toLowerCase()),
-  );
-  layouts.sort((a, b) => {
-    const score = (scr: ApkLayoutScreen) => {
-      if (scr.linkedActivity && launcherActivityNames.has(scr.linkedActivity.toLowerCase())) return 0;
-      if (scr.screenName === 'activity_main' || scr.screenName === 'main') return 1;
-      return 2;
+    // 5. Inspect native libraries & architectures
+    const nativeLibraries = entryNames.filter((k) => k.startsWith('lib/') && k.endsWith('.so'));
+    const archSet = new Set(nativeLibraries.map((l) => l.split('/')[1]).filter(Boolean));
+    const architectures = Array.from(archSet);
+
+    // 6. Inspect signing certificate metadata
+    const certEntry = entryNames.find((k) => /^META-INF\/.+\.(RSA|DSA|EC)$/i.test(k)) ?? null;
+    let certificate: ApkCertificateInfo;
+    if (certEntry) {
+      const certBuf = (await readEntryBuf(certEntry, 4 * 1024 * 1024)) ?? Buffer.alloc(0);
+      const fp = crypto.createHash('sha256').update(certBuf).digest('hex').match(/.{2}/g)?.join(':').toUpperCase() ?? null;
+      const printable = certBuf.toString('utf8').replace(/[^\x20-\x7e]+/g, ' ').trim().slice(0, 140);
+      certificate = {
+        present: true,
+        signatureScheme: 'JAR v1 (META-INF) detected',
+        signerEntry: certEntry,
+        sha256Fingerprint: fp,
+        subjectSummary: printable || 'DER-encoded X.509 certificate block',
+        note: 'Any modification to this APK invalidates its original signature and requires signing with an authorized keystore.',
+      };
+    } else {
+      certificate = {
+        present: false,
+        signatureScheme: 'Unsigned or APK Signature Scheme v2/v3 block only',
+        signerEntry: null,
+        sha256Fingerprint: null,
+        subjectSummary: 'No META-INF/*.RSA certificate entry found',
+        note: 'Unsigned APKs cannot be installed on Android devices without signing.',
+      };
+    }
+
+    // 7. Honest obfuscation & environment limitations disclosure
+    const allClassNames = dexFiles.flatMap((d) => d.classes.map((c) => c.className.split('.').pop() ?? ''));
+    const shortObfuscatedCount = allClassNames.filter((n) => n.length <= 2).length;
+    const obfuscationDetected = allClassNames.length > 5 && shortObfuscatedCount / allClassNames.length > 0.35;
+
+    if (obfuscationDetected) {
+      limitations.push('Short 1-2 character class names detected — ProGuard/R8 obfuscation is likely active; original symbols are unrecoverable.');
+    }
+    if (nativeLibraries.length > 0) {
+      limitations.push(`Contains ${nativeLibraries.length} native .so library file(s); native ARM/x86 machine code disassembly is not performed in this web runtime.`);
+    }
+    limitations.push('Reconstructed Smali and Pseudo-Java views are generated structurally from DEX binary tables and are NOT original Kotlin/Java source code.');
+    limitations.push('Live Android OS execution and Logcat streaming require an external authorized Android device or emulator bridge (not connected in browser container).');
+
+    const report: ApkAnalysisReport = {
+      id: apkId,
+      fileName: path.basename(absPath),
+      originalPath: toRelativeWorkspacePath(absPath),
+      workingCopyPath: toRelativeWorkspacePath(workingCopyApkPath),
+      fileSize: stat.size,
+      sha256,
+      analyzedAt: new Date().toISOString(),
+      manifest,
+      entries,
+      architectures,
+      nativeLibraries,
+      dexFiles,
+      resources,
+      layouts,
+      certificate,
+      limitations,
+      obfuscationDetected,
     };
-    const diff = score(a) - score(b);
-    return diff !== 0 ? diff : a.screenName.localeCompare(b.screenName);
-  });
 
-  // 5. Inspect native libraries & architectures
-  const nativeLibraries = entryNames.filter((k) => k.startsWith('lib/') && k.endsWith('.so'));
-  const archSet = new Set(nativeLibraries.map((l) => l.split('/')[1]).filter(Boolean));
-  const architectures = Array.from(archSet);
-
-  // 6. Inspect signing certificate metadata
-  const certEntry = entryNames.find((k) => /^META-INF\/.+\.(RSA|DSA|EC)$/i.test(k)) ?? null;
-  let certificate: ApkCertificateInfo;
-  if (certEntry) {
-    const certBuf = Buffer.from(unzipped[certEntry]);
-    const fp = crypto.createHash('sha256').update(certBuf).digest('hex').match(/.{2}/g)?.join(':').toUpperCase() ?? null;
-    const printable = certBuf.toString('utf8').replace(/[^\x20-\x7e]+/g, ' ').trim().slice(0, 140);
-    certificate = {
-      present: true,
-      signatureScheme: 'JAR v1 (META-INF) detected',
-      signerEntry: certEntry,
-      sha256Fingerprint: fp,
-      subjectSummary: printable || 'DER-encoded X.509 certificate block',
-      note: 'Any modification to this APK invalidates its original signature and requires signing with an authorized keystore.',
-    };
-  } else {
-    certificate = {
-      present: false,
-      signatureScheme: 'Unsigned or APK Signature Scheme v2/v3 block only',
-      signerEntry: null,
-      sha256Fingerprint: null,
-      subjectSummary: 'No META-INF/*.RSA certificate entry found',
-      note: 'Unsigned APKs cannot be installed on Android devices without signing.',
-    };
+    analyzedApks.set(apkId, report);
+    return report;
+  } finally {
+    await fh.close();
   }
-
-  // 7. Honest obfuscation & environment limitations disclosure
-  const allClassNames = dexFiles.flatMap((d) => d.classes.map((c) => c.className.split('.').pop() ?? ''));
-  const shortObfuscatedCount = allClassNames.filter((n) => n.length <= 2).length;
-  const obfuscationDetected = allClassNames.length > 5 && shortObfuscatedCount / allClassNames.length > 0.35;
-
-  if (obfuscationDetected) {
-    limitations.push('Short 1-2 character class names detected — ProGuard/R8 obfuscation is likely active; original symbols are unrecoverable.');
-  }
-  if (nativeLibraries.length > 0) {
-    limitations.push(`Contains ${nativeLibraries.length} native .so library file(s); native ARM/x86 machine code disassembly is not performed in this web runtime.`);
-  }
-  limitations.push('Reconstructed Smali and Pseudo-Java views are generated structurally from DEX binary tables and are NOT original Kotlin/Java source code.');
-  limitations.push('Live Android OS execution and Logcat streaming require an external authorized Android device or emulator bridge (not connected in browser container).');
-
-  const report: ApkAnalysisReport = {
-    id: apkId,
-    fileName: path.basename(absPath),
-    originalPath: toRelativeWorkspacePath(absPath),
-    workingCopyPath: toRelativeWorkspacePath(workingCopyApkPath),
-    fileSize: raw.length,
-    sha256,
-    analyzedAt: new Date().toISOString(),
-    manifest,
-    entries,
-    architectures,
-    nativeLibraries,
-    dexFiles,
-    resources,
-    layouts,
-    certificate,
-    limitations,
-    obfuscationDetected,
-  };
-
-  analyzedApks.set(apkId, report);
-  return report;
 }
 
 export function getCachedApkReport(apkId: string): ApkAnalysisReport | undefined {
@@ -1235,6 +1305,12 @@ export async function repackageAndSignApk(
   const report = analyzedApks.get(apkId);
   if (!report) throw new Error('APK not loaded');
   const originalAbs = resolveSafePath(report.originalPath);
+  const stat = await fs.stat(originalAbs);
+  if (stat.size > 256 * 1024 * 1024) {
+    throw new Error(
+      `This APK is ${Math.round(stat.size / (1024 * 1024))} MB. Full reverse-engineering inspection supports up to 2 GB, while in-memory ZIP repackaging supports APKs up to 256 MB.`,
+    );
+  }
   const originalBytes = await fs.readFile(originalAbs);
   const unzipped = unzipSync(new Uint8Array(originalBytes));
 

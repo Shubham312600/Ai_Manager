@@ -29,7 +29,12 @@ import {
   setApiBaseUrl,
   testRemoteBackendConnection,
 } from '../services/api';
-import { FIREBASE_PROJECT_ID, isNativeCapacitorApp, sendPasswordReset } from '../services/firebaseClient';
+import {
+  FIREBASE_PROJECT_ID,
+  getNativeAndroidSigningInfo,
+  isNativeCapacitorApp,
+  sendPasswordReset,
+} from '../services/firebaseClient';
 import type { ThemePreference } from '../utils/theme';
 
 interface SystemSettingsViewProps {
@@ -146,6 +151,14 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   const [passwordInput, setPasswordInput] = useState('');
   const [showEmailProviderGuide, setShowEmailProviderGuide] = useState(false);
   const [backendUrlInput, setBackendUrlInput] = useState(() => getApiBaseUrl());
+  const [androidSigningInfo, setAndroidSigningInfo] = useState<{ packageName: string; sha1: string } | null>(null);
+  const [workspaceConnecting, setWorkspaceConnecting] = useState(false);
+
+  useEffect(() => {
+    if (isNativeApp && mode === 'settings') {
+      void getNativeAndroidSigningInfo().then(setAndroidSigningInfo);
+    }
+  }, [isNativeApp, mode]);
 
   const checkModelStatus = useCallback(
     async (modelOverride?: string, silentOnError = false) => {
@@ -740,75 +753,108 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       </section>
 
       {/* Google Workspace (Drive, Picker & Gmail) Authorization */}
-      <section className="bg-slate-900/90 border border-slate-800 rounded-lg p-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-start gap-2.5">
-          <Cloud className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
-          <div>
-            <h3 className="text-sm font-semibold text-slate-100">Google Workspace (Drive, Picker &amp; Gmail)</h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              {isNativeApp
-                ? 'Google blocks Workspace OAuth popups inside embedded Android WebViews. Open your hosted AI Manager web URL in Chrome to connect Google Drive, Picker, and Gmail.'
-                : 'Connect Google Drive, Google Picker, and Gmail using client-side OAuth. Access tokens stay strictly in memory and are cleared on sign-out.'}
-            </p>
+      <section className="bg-slate-900/90 border border-slate-800 rounded-lg p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-2.5 max-w-2xl">
+            <Cloud className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">Google Workspace (Drive, Picker &amp; Gmail)</h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                {isNativeApp
+                  ? 'Google blocks browser OAuth popups in WebViews, so this Android app uses native Google Play Services Authorization to access Google Drive and Gmail directly inside the app.'
+                  : 'Connect Google Drive, Google Picker, and Gmail using client-side OAuth. Access tokens stay strictly in memory and are cleared on sign-out.'}
+              </p>
+            </div>
           </div>
-        </div>
-        {isNativeApp ? (
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] font-mono text-amber-300 border border-amber-500/40 bg-amber-500/10 rounded px-2.5 py-1">
-              Web Browser Only
-            </span>
-            {backendUrlInput && (
+          {driveConnected ? (
+            <div className="flex items-center gap-3">
+              <span className="text-xs font-mono text-emerald-400">Connected</span>
               <button
                 type="button"
-                onClick={() => {
-                  navigator.clipboard?.writeText(backendUrlInput).then(
-                    () => onNotify('Copied web app URL — paste in Chrome to connect Google Drive & Gmail.'),
-                    () => onNotify(`Open ${backendUrlInput} in Chrome to connect Google Workspace.`),
-                  );
-                }}
-                className="px-3 py-1.5 rounded border border-slate-700 bg-slate-950 text-xs text-slate-200 hover:bg-slate-800"
+                onClick={onDisconnectDrive}
+                className="px-3 py-1.5 rounded border border-rose-500/40 bg-rose-500/10 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
               >
-                Copy Web URL
+                Disconnect
               </button>
-            )}
-          </div>
-        ) : driveConnected ? (
-          <div className="flex items-center gap-3">
-            <span className="text-xs font-mono text-emerald-400">Connected</span>
+            </div>
+          ) : (
             <button
               type="button"
-              onClick={onDisconnectDrive}
-              className="px-3 py-1.5 rounded border border-rose-500/40 bg-rose-500/10 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+              disabled={workspaceConnecting}
+              onClick={async () => {
+                setWorkspaceConnecting(true);
+                try {
+                  await onConnectDrive();
+                } finally {
+                  setWorkspaceConnecting(false);
+                }
+              }}
+              className="inline-flex items-center gap-2.5 px-3.5 py-2 rounded-[4px] bg-white text-[#1F1F1F] border border-[#747775] text-xs font-medium hover:bg-slate-100 transition-colors disabled:opacity-60"
             >
-              Disconnect
+              <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="#4285F4"
+                  d="M23.49 12.27c0-.79-.07-1.55-.2-2.27H12v4.3h6.44a5.5 5.5 0 0 1-2.39 3.61v3h3.87c2.26-2.08 3.57-5.15 3.57-8.64Z"
+                />
+                <path
+                  fill="#34A853"
+                  d="M12 24c3.24 0 5.95-1.07 7.93-2.91l-3.87-3c-1.07.72-2.44 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.28v3.1A12 12 0 0 0 12 24Z"
+                />
+                <path
+                  fill="#FBBC05"
+                  d="M5.28 14.29a7.2 7.2 0 0 1 0-4.58v-3.1H1.28a12 12 0 0 0 0 10.78l4-3.1Z"
+                />
+                <path
+                  fill="#EA4335"
+                  d="M12 4.76c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.61l4 3.1c.95-2.84 3.6-4.95 6.72-4.95Z"
+                />
+              </svg>
+              {workspaceConnecting ? 'Authorizing...' : 'Sign in with Google'}
             </button>
+          )}
+        </div>
+
+        {isNativeApp && (
+          <div className="bg-slate-950 border border-slate-800 rounded-md p-3.5 text-xs space-y-2">
+            <div className="font-semibold text-slate-200">
+              One-Time Android OAuth Client Setup (Google Cloud Console)
+            </div>
+            <p className="text-[11px] text-slate-400">
+              If Google Play Services returns code 10, add an <strong>Android</strong> OAuth 2.0 Client ID in project{' '}
+              <span className="font-mono text-cyan-300">{FIREBASE_PROJECT_ID || 'your-project'}</span> under{' '}
+              <strong>APIs &amp; Services → Credentials</strong> using these exact values:
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+              <div className="bg-slate-900 border border-slate-800 rounded p-2">
+                <div className="text-[10px] uppercase tracking-wider text-slate-500">Package Name</div>
+                <div className="font-mono text-[11px] text-slate-200 break-all mt-0.5">
+                  {androidSigningInfo?.packageName || 'com.aimanager.workstation'}
+                </div>
+              </div>
+              <div className="bg-slate-900 border border-slate-800 rounded p-2 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-500">APK Signing SHA-1</div>
+                  <div className="font-mono text-[11px] text-cyan-300 break-all mt-0.5">
+                    {androidSigningInfo?.sha1 || 'Reading certificate...'}
+                  </div>
+                </div>
+                {androidSigningInfo?.sha1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(androidSigningInfo.sha1).then(
+                        () => onNotify('Copied APK SHA-1 fingerprint'),
+                        () => onNotify(`SHA-1: ${androidSigningInfo.sha1}`),
+                      );
+                    }}
+                    className="px-2 py-1 rounded border border-slate-700 bg-slate-950 text-[11px] text-slate-200 hover:bg-slate-800 shrink-0"
+                  >
+                    Copy
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
-        ) : (
-          <button
-            type="button"
-            onClick={() => void onConnectDrive()}
-            className="inline-flex items-center gap-2.5 px-3.5 py-2 rounded-[4px] bg-white text-[#1F1F1F] border border-[#747775] text-xs font-medium hover:bg-slate-100 transition-colors"
-          >
-            <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-              <path
-                fill="#4285F4"
-                d="M23.49 12.27c0-.79-.07-1.55-.2-2.27H12v4.3h6.44a5.5 5.5 0 0 1-2.39 3.61v3h3.87c2.26-2.08 3.57-5.15 3.57-8.64Z"
-              />
-              <path
-                fill="#34A853"
-                d="M12 24c3.24 0 5.95-1.07 7.93-2.91l-3.87-3c-1.07.72-2.44 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.28v3.1A12 12 0 0 0 12 24Z"
-              />
-              <path
-                fill="#FBBC05"
-                d="M5.28 14.29a7.2 7.2 0 0 1 0-4.58v-3.1H1.28a12 12 0 0 0 0 10.78l4-3.1Z"
-              />
-              <path
-                fill="#EA4335"
-                d="M12 4.76c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.61l4 3.1c.95-2.84 3.6-4.95 6.72-4.95Z"
-              />
-            </svg>
-            Sign in with Google
-          </button>
         )}
       </section>
 

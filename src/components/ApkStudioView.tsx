@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { MAX_APK_SIZE_BYTES } from '../utils/streamingZip';
 import {
   KeyRound,
   Upload,
@@ -49,6 +50,8 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
     compiledEntries?: string[];
     warnings: string[];
   } | null>(null);
+  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
+  const apkFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadApks = useCallback(async () => {
     try {
@@ -86,17 +89,27 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
   }, [initialApkPath, loadApks, inspectApk]);
 
   const handleUploadApk = async (file: File) => {
+    if (file.size > MAX_APK_SIZE_BYTES) {
+      onNotify(`APK is ${formatBytes(file.size)}, which exceeds the 2 GB limit.`, 'error');
+      return;
+    }
+    if (!/\.(apk|apks|xapk|zip)$/i.test(file.name)) {
+      onNotify('Please select an Android .apk, .apks, .xapk, or .zip package file.', 'error');
+      return;
+    }
     setLoading(true);
+    setUploadStatus(`Importing & indexing ${file.name} (${formatBytes(file.size)})...`);
     try {
       const res = await api.uploadApk(file);
       setReport(res.report);
       await loadApks();
       onWorkspaceMutated?.();
-      onNotify(`Imported and analyzed ${file.name}`);
+      onNotify(`Imported and analyzed ${file.name} (${formatBytes(file.size)})`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'APK upload failed', 'error');
     } finally {
       setLoading(false);
+      setUploadStatus(null);
     }
   };
 
@@ -153,20 +166,26 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
             )}
           </select>
 
-          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-xs font-medium text-slate-100 hover:border-cyan-500/50 cursor-pointer whitespace-nowrap">
+          <input
+            ref={apkFileInputRef}
+            type="file"
+            aria-label="Choose APK file from device"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleUploadApk(f);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => apkFileInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-xs font-medium text-slate-100 hover:border-cyan-500/50 cursor-pointer whitespace-nowrap disabled:opacity-50"
+          >
             <Upload className="w-3.5 h-3.5 text-cyan-400" />
             Import APK
-            <input
-              type="file"
-              accept=".apk,.apks,.xapk,.zip"
-              className="sr-only"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleUploadApk(f);
-                e.target.value = '';
-              }}
-            />
-          </label>
+          </button>
 
           <div className="flex items-center p-0.5 bg-panel border border-slate-800 rounded-lg">
             <button
@@ -191,14 +210,26 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
         </div>
       </div>
 
-      {loading && <div className="p-8 text-sm text-slate-400">Parsing binary APK structures (AXML, ARSC, DEX)...</div>}
+      {loading && (
+        <div className="p-8 text-sm text-slate-400">
+          {uploadStatus || 'Parsing binary APK structures (AXML, ARSC, DEX)...'}
+        </div>
+      )}
 
       {!loading && !report && (
-        <div className="bg-panel border border-slate-800 rounded-xl p-10 text-center space-y-3">
+        <div className="bg-panel border border-slate-800 rounded-xl p-10 text-center space-y-4">
           <p className="text-sm font-semibold text-slate-100">No Android APK Loaded</p>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
-            Click <strong>Import APK</strong> above to upload an Android <span className="font-mono">.apk</span> file from your device for binary manifest decoding, DEX class inspection, Tap-to-Code layout tracing, and working-copy repackaging.
+            Upload any Android <span className="font-mono">.apk</span> file up to <strong>2 GB</strong> from your device for zero-OOM binary manifest decoding, DEX class inspection, Tap-to-Code layout tracing, and working-copy repackaging.
           </p>
+          <button
+            type="button"
+            onClick={() => apkFileInputRef.current?.click()}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400"
+          >
+            <Upload className="w-4 h-4" />
+            Import APK from Device (up to 2 GB)
+          </button>
         </div>
       )}
 

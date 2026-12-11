@@ -15,6 +15,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        registerPlugin(GoogleWorkspaceAuthPlugin.class);
         super.onCreate(savedInstanceState);
 
         final int bgColor = Color.parseColor("#070D19");
