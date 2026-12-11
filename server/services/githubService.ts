@@ -233,6 +233,36 @@ export function getSessionEntry(sessionId?: string | null): GitHubSessionEntry |
   return entry;
 }
 
+export interface WorkspaceAuthorizationFailure {
+  status: 401 | 403 | 503;
+  error: string;
+}
+
+/**
+ * The server currently stores one shared workspace per process. Until durable
+ * per-user/project isolation is available, only the configured GitHub owner may
+ * access it. An unset owner fails closed.
+ */
+export function authorizeWorkspaceOwner(
+  userLogin: unknown,
+  configuredOwnerLogin = process.env['AI_MANAGER_WORKSPACE_OWNER_LOGIN'] || '',
+): WorkspaceAuthorizationFailure | null {
+  if (typeof userLogin !== 'string' || !userLogin.trim()) {
+    return { status: 401, error: 'A valid GitHub session is required.' };
+  }
+  const owner = configuredOwnerLogin.trim().replace(/^@/, '').toLowerCase();
+  if (!owner) {
+    return {
+      status: 503,
+      error: 'Workspace access is disabled until AI_MANAGER_WORKSPACE_OWNER_LOGIN is configured.',
+    };
+  }
+  if (userLogin.trim().replace(/^@/, '').toLowerCase() !== owner) {
+    return { status: 403, error: 'This GitHub account is not authorized to access the shared workspace.' };
+  }
+  return null;
+}
+
 export function getSessionToken(sessionId?: string | null): string | null {
   return getSessionEntry(sessionId)?.accessToken ?? null;
 }
