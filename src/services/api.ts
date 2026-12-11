@@ -291,8 +291,18 @@ export class ApiBackendUnavailableError extends Error {
   }
 }
 
+export class ApiHttpError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = 'ApiHttpError';
+  }
+}
+
 export function isBackendUnavailableError(err: unknown): boolean {
   if (err instanceof ApiBackendUnavailableError) return true;
+  // A server response proves that an HTTP endpoint was reached. In particular,
+  // auth and authorization denials must never switch a protected call to local mode.
+  if (err instanceof ApiHttpError) return false;
   if (err instanceof TypeError) return true; // Network / CORS fetch failure
   const msg = err instanceof Error ? err.message : String(err ?? '');
   return /failed to fetch|networkerror|load failed|not connected|backend server/i.test(msg);
@@ -380,16 +390,11 @@ export async function parseApiJsonResponse<T>(res: Response): Promise<T> {
     trimmed.startsWith('<html');
 
   if (!res.ok) {
-    if (looksLikeHtml || res.status === 404 || res.status === 502 || res.status === 503) {
-      if (looksLikeHtml) {
-        throw new ApiBackendUnavailableError();
-      }
-    }
     const errMsg =
       parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
         ? (parsed as { error: string }).error
         : `Request failed (${res.status})`;
-    throw new Error(errMsg);
+    throw new ApiHttpError(errMsg, res.status);
   }
 
   if (looksLikeHtml || parseFailed || trimmed.length === 0) {
