@@ -16,8 +16,6 @@ export const APKS_DIR = path.join(WORKSPACE_ROOT, 'apks');
 export const WORKING_COPIES_DIR = path.join(WORKSPACE_ROOT, 'working_copies');
 export const CHECKPOINTS_DIR = path.join(WORKSPACE_ROOT, 'checkpoints');
 export const RECYCLE_BIN_DIR = path.join(WORKSPACE_ROOT, 'recycle_bin');
-const RECYCLE_INDEX_FILE = path.join(RECYCLE_BIN_DIR, '.index.json');
-const CHECKPOINTS_INDEX_FILE = path.join(CHECKPOINTS_DIR, '.index.json');
 
 const ARCHIVE_EXTS = new Set(['.zip', '.tar', '.gz', '.tgz', '.jar', '.aab', '.apks', '.xapk', '.7z', '.rar']);
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico', '.svg']);
@@ -111,15 +109,21 @@ export function formatPermissions(mode: number, isDirectory: boolean): string {
 }
 
 export async function ensureWorkspaceInitialized(): Promise<void> {
-  await Promise.all([
-    fs.mkdir(WORKSPACE_ROOT, { recursive: true }),
-    fs.mkdir(PROJECTS_DIR, { recursive: true }),
-    fs.mkdir(APKS_DIR, { recursive: true }),
-    fs.mkdir(path.join(WORKSPACE_ROOT, 'archives'), { recursive: true }),
-    fs.mkdir(WORKING_COPIES_DIR, { recursive: true }),
-    fs.mkdir(CHECKPOINTS_DIR, { recursive: true }),
-    fs.mkdir(RECYCLE_BIN_DIR, { recursive: true }),
-  ]);
+  if (lstatIfPresent(WORKSPACE_ROOT)?.isSymbolicLink()) {
+    throw new Error('Workspace root cannot be a symbolic link.');
+  }
+
+  await fs.mkdir(WORKSPACE_ROOT, { recursive: true });
+  for (const relativePath of [
+    'projects',
+    'apks',
+    'archives',
+    'working_copies',
+    'checkpoints',
+    'recycle_bin',
+  ]) {
+    await fs.mkdir(resolveSafePath(relativePath), { recursive: true });
+  }
 }
 
 export async function listDirectory(
@@ -392,8 +396,9 @@ export async function copyOrMoveEntry(sourceRel: string, destDirRel: string, mod
 }
 
 async function readRecycleIndex(): Promise<RecycleBinEntry[]> {
+  const indexPath = resolveSafePath('recycle_bin/.index.json');
   try {
-    const raw = await fs.readFile(RECYCLE_INDEX_FILE, 'utf8');
+    const raw = await fs.readFile(indexPath, 'utf8');
     return JSON.parse(raw) as RecycleBinEntry[];
   } catch {
     return [];
@@ -401,11 +406,26 @@ async function readRecycleIndex(): Promise<RecycleBinEntry[]> {
 }
 
 async function writeRecycleIndex(entries: RecycleBinEntry[]): Promise<void> {
-  await fs.mkdir(RECYCLE_BIN_DIR, { recursive: true });
-  await fs.writeFile(RECYCLE_INDEX_FILE, JSON.stringify(entries, null, 2), 'utf8');
+  const recycleDir = resolveSafePath('recycle_bin');
+  const indexPath = resolveSafePath('recycle_bin/.index.json');
+  await fs.mkdir(recycleDir, { recursive: true });
+  await fs.writeFile(indexPath, JSON.stringify(entries, null, 2), 'utf8');
+}
+
+function assertRecycleEntryId(id: string): void {
+  if (!/^trash_\\d+_[a-f0-9]{6}$/.test(id)) {
+    throw new Error('Invalid recycle bin entry id');
+  }
+}
+
+function assertCheckpointId(id: string): void {
+  if (!/^cp_\\d+_[a-f0-9]{6}$/.test(id)) {
+    throw new Error('Invalid checkpoint id');
+  }
 }
 
 export async function deleteToRecycleBin(relativePath: string, permanent = false): Promise<{ deleted: boolean; recycleEntry?: RecycleBinEntry }> {
+  await ensureWorkspaceInitialized();
   const abs = resolveSafePath(relativePath, { allowFinalSymlink: true });
   if (abs === WORKSPACE_ROOT) throw new Error('Cannot delete workspace root');
   const rel = toRelativeWorkspacePath(abs);
@@ -419,7 +439,7 @@ export async function deleteToRecycleBin(relativePath: string, permanent = false
     return { deleted: true };
   }
   const id = `trash_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-  const storedPath = path.join(RECYCLE_BIN_DIR, id);
+  const storedPath = resolveSafePath(`recycle_bin/${id}`);
   await fs.rename(abs, storedPath);
   const entry: RecycleBinEntry = {
     id,
@@ -441,10 +461,13 @@ export async function listRecycleBin(): Promise<RecycleBinEntry[]> {
 }
 
 export async function restoreFromRecycleBin(id: string): Promise<string> {
+  await ensureWorkspaceInitialized();
+  assertRecycleEntryId(id);
   const index = await readRecycleIndex();
   const entry = index.find((e) => e.id === id);
   if (!entry) throw new Error('Recycle bin entry not found');
-  const storedPath = path.join(RECYCLE_BIN_DIR, entry.id);
+  assertRecycleEntryId(entry.id);
+  const storedPath = resolveSafePath(`recycle_bin/${entry.id}`);
   const destAbs = resolveSafePath(entry.originalPath);
   await fs.mkdir(path.dirname(destAbs), { recursive: true });
   await fs.rename(storedPath, destAbs);
@@ -453,16 +476,20 @@ export async function restoreFromRecycleBin(id: string): Promise<string> {
 }
 
 export async function purgeRecycleBin(id?: string): Promise<void> {
+  await ensureWorkspaceInitialized();
+  if (id) assertRecycleEntryId(id);
   const index = await readRecycleIndex();
   if (id) {
     const entry = index.find((e) => e.id === id);
     if (entry) {
-      await fs.rm(path.join(RECYCLE_BIN_DIR, entry.id), { recursive: true, force: true });
+      assertRecycleEntryId(entry.id);
+      await fs.rm(resolveSafePath(`recycle_bin/${entry.id}`), { recursive: true, force: true });
       await writeRecycleIndex(index.filter((e) => e.id !== id));
     }
   } else {
     for (const entry of index) {
-      await fs.rm(path.join(RECYCLE_BIN_DIR, entry.id), { recursive: true, force: true });
+      assertRecycleEntryId(entry.id);
+      await fs.rm(resolveSafePath(`recycle_bin/${entry.id}`), { recursive: true, force: true });
     }
     await writeRecycleIndex([]);
   }
@@ -588,8 +615,9 @@ export async function analyzeStorage(): Promise<StorageBreakdown> {
 }
 
 async function readCheckpointsIndex(): Promise<CheckpointRecord[]> {
+  const indexPath = resolveSafePath('checkpoints/.index.json');
   try {
-    const raw = await fs.readFile(CHECKPOINTS_INDEX_FILE, 'utf8');
+    const raw = await fs.readFile(indexPath, 'utf8');
     return JSON.parse(raw) as CheckpointRecord[];
   } catch {
     return [];
@@ -605,7 +633,7 @@ export async function createCheckpoint(projectRelPath: string, label: string, de
   await ensureWorkspaceInitialized();
   const absProject = resolveSafePath(projectRelPath);
   const id = `cp_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-  const snapDir = path.join(CHECKPOINTS_DIR, id);
+  const snapDir = resolveSafePath(`checkpoints/${id}`);
   await fs.mkdir(snapDir, { recursive: true });
   await fs.cp(absProject, snapDir, {
     recursive: true,
@@ -647,18 +675,33 @@ export async function createCheckpoint(projectRelPath: string, label: string, de
   };
   const list = await readCheckpointsIndex();
   list.unshift(record);
-  await fs.writeFile(CHECKPOINTS_INDEX_FILE, JSON.stringify(list.slice(0, 50), null, 2), 'utf8');
+  await fs.writeFile(
+    resolveSafePath('checkpoints/.index.json'),
+    JSON.stringify(list.slice(0, 50), null, 2),
+    'utf8',
+  );
   return record;
 }
 
 export async function rollbackCheckpoint(checkpointId: string): Promise<CheckpointRecord> {
+  assertCheckpointId(checkpointId);
   const list = await readCheckpointsIndex();
   const record = list.find((c) => c.id === checkpointId);
   if (!record) throw new Error('Checkpoint not found');
-  const snapDir = path.join(CHECKPOINTS_DIR, record.id);
+  assertCheckpointId(record.id);
+  const snapDir = resolveSafePath(`checkpoints/${record.id}`);
   const targetAbs = resolveSafePath(record.projectRoot);
   await fs.rm(targetAbs, { recursive: true, force: true });
   await fs.mkdir(targetAbs, { recursive: true });
-  await fs.cp(snapDir, targetAbs, { recursive: true });
+  await fs.cp(snapDir, targetAbs, {
+    recursive: true,
+    filter: (source) => {
+      try {
+        return !lstatSync(source).isSymbolicLink();
+      } catch {
+        return false;
+      }
+    },
+  });
   return record;
 }
