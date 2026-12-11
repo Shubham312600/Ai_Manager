@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import {
   ApiBackendUnavailableError,
   isBackendUnavailableError,
+  isRemoteNotFoundError,
   isValidOverviewPayload,
+  mergeRemoteAndLocalApks,
+  mergeRemoteAndLocalFiles,
   parseApiJsonResponse,
 } from './api';
 
@@ -56,4 +59,43 @@ test('isValidOverviewPayload rejects partial or empty objects and accepts valid 
     }),
     true,
   );
+});
+
+test('mergeRemoteAndLocalApks preserves locally uploaded APKs after connecting a remote backend', () => {
+  const local = [
+    { path: 'apks/offline_app.apk', name: 'offline_app.apk', size: 12_000_000, modifiedAt: '2026-12-11T10:00:00.000Z' },
+    { path: 'apks/shared.apk', name: 'shared.apk', size: 5_000_000, modifiedAt: '2026-12-11T09:00:00.000Z' },
+  ];
+  const remote = [
+    { path: 'apks/shared.apk', name: 'shared.apk', size: 5_000_000, modifiedAt: '2026-12-11T11:00:00.000Z' },
+  ];
+  const merged = mergeRemoteAndLocalApks(remote, local);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].path, 'apks/shared.apk');
+  assert.equal(merged[1].path, 'apks/offline_app.apk');
+});
+
+test('mergeRemoteAndLocalFiles keeps locally uploaded files visible alongside remote directory listings', () => {
+  const merged = mergeRemoteAndLocalFiles(
+    [],
+    [
+      {
+        name: 'offline_app.apk',
+        path: 'apks/offline_app.apk',
+        isDirectory: false,
+        isSymlink: false,
+        size: 12_000_000,
+        modifiedAt: '2026-12-11T10:00:00.000Z',
+        extension: '.apk',
+        mimeCategory: 'apk',
+        permissions: '-rw-r--r--',
+        isHidden: false,
+      },
+    ],
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].name, 'offline_app.apk');
+  assert.equal(isRemoteNotFoundError(new Error('APK not found: apks/offline_app.apk')), true);
+  assert.equal(isRemoteNotFoundError(new Error('Request failed (404)')), true);
+  assert.equal(isRemoteNotFoundError(new Error('Permission denied')), false);
 });

@@ -1297,6 +1297,43 @@ export const localWorkstation = {
     return { archivePath: outNorm, fileCount, size: zipped.length };
   },
 
+  hasEntry(path: string): boolean {
+    try {
+      const norm = normalizePath(path);
+      if (!norm) return false;
+      const state = loadState();
+      return Boolean(state.nodes[norm]);
+    } catch {
+      return false;
+    }
+  },
+
+  hasAnalyzedApk(apkId: string): boolean {
+    return analyzedLocalApks.has(apkId);
+  },
+
+  async mirrorUploadedApkFile(file: File, targetPath: string): Promise<void> {
+    if (file.size > MAX_APK_SIZE_BYTES) return;
+    const norm = normalizePath(targetPath);
+    if (!norm) return;
+    const state = loadState();
+    const parent = parentOf(norm);
+    if (parent) ensureDir(state, parent);
+    await storeLargeBlob(norm, file);
+    const now = new Date().toISOString();
+    state.nodes[norm] = {
+      path: norm,
+      isDirectory: false,
+      isBinary: true,
+      storedInBlobDb: true,
+      content: '',
+      size: file.size,
+      createdAt: state.nodes[norm]?.createdAt ?? now,
+      modifiedAt: now,
+    };
+    persistState(state);
+  },
+
   listApks() {
     const state = loadState();
     const apks = Object.values(state.nodes)

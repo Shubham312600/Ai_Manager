@@ -28,7 +28,8 @@ import {
   where,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { ProjectAuditReport, UserBookmark } from '../types/workstation';
+import type { AgentMessage, ProjectAuditReport, UserBookmark } from '../types/workstation';
+import { buildCloudChatMessagePayload, sanitizeChatMessageId } from '../utils/chatHistory';
 
 // Google Workspace OAuth scopes (Drive, Picker, and Gmail) — all configured in OAuth client
 export const WORKSPACE_SCOPES = [
@@ -405,5 +406,64 @@ export async function saveCloudAuditSummary(uid: string, report: ProjectAuditRep
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function fetchCloudChatHistory(uid: string): Promise<AgentMessage[]> {
+  const path = `users/${uid}/chatMessages`;
+  try {
+    const q = query(collection(db, 'users', uid, 'chatMessages'), where('ownerId', '==', uid), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        const role = data.role === 'user' || data.role === 'assistant' ? data.role : 'assistant';
+        const msg: AgentMessage = {
+          id: d.id,
+          role,
+          content: String(data.content ?? ''),
+          timestamp:
+            typeof data.clientTimestamp === 'string' && data.clientTimestamp
+              ? data.clientTimestamp
+              : data.createdAt?.toDate
+                ? data.createdAt.toDate().toISOString()
+                : new Date().toISOString(),
+        };
+        if (typeof data.model === 'string' && data.model) {
+          msg.model = data.model;
+        }
+        if (typeof data.error === 'string' && data.error) {
+          msg.error = data.error;
+        }
+        return msg;
+      })
+      .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function saveCloudChatMessage(uid: string, message: AgentMessage): Promise<void> {
+  const safeId = sanitizeChatMessageId(message.id);
+  const path = `users/${uid}/chatMessages/${safeId}`;
+  try {
+    const payload = buildCloudChatMessagePayload(uid, message);
+    await setDoc(doc(db, 'users', uid, 'chatMessages', safeId), {
+      ...payload,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function clearCloudChatHistory(uid: string): Promise<void> {
+  const path = `users/${uid}/chatMessages`;
+  try {
+    const q = query(collection(db, 'users', uid, 'chatMessages'), where('ownerId', '==', uid), limit(100));
+    const snap = await getDocs(q);
+    await Promise.all(snap.docs.map((d) => deleteDoc(doc(db, 'users', uid, 'chatMessages', d.id))));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
   }
 }

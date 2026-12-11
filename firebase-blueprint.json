@@ -98,6 +98,48 @@
         }
       },
       "required": ["ownerId", "targetPath", "modelUsed", "summary", "findingCount", "createdAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Persisted Gemini Autonomous Agent chat message synced per user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"]
+        },
+        "content": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 8000
+        },
+        "model": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "error": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "clientTimestamp": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "role", "content", "model", "error", "clientTimestamp", "createdAt"]
     }
   },
   "firestore": {
@@ -112,6 +154,10 @@
     "/users/{userId}/audits/{auditId}": {
       "schema": { "$ref": "#/entities/AuditRecord" },
       "description": "User-owned Gemini project audit summaries."
+    },
+    "/users/{userId}/chatMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "User-owned Gemini Autonomous Agent conversation history."
     }
   }
 }

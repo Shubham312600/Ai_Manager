@@ -682,6 +682,7 @@ export default function App() {
 
           {destination === 'ai' && (
             <AiAgentView
+              userId={user?.uid ?? null}
               initialPrompt={aiInitialPrompt}
               activeFile={activeFile}
               activeProject={activeProject}

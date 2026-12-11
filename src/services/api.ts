@@ -93,6 +93,58 @@ export function isValidOverviewPayload(data: unknown): boolean {
   return typeof stats.projectCount === 'number' && Array.isArray(stats.projects);
 }
 
+export function isRemoteNotFoundError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /\b(404|enoent|not found|does not exist|no such file|session not found)\b/i.test(msg);
+}
+
+export interface ApkSummaryItem {
+  path: string;
+  name: string;
+  size: number;
+  modifiedAt: string;
+}
+
+export function mergeRemoteAndLocalApks(remote: ApkSummaryItem[], local: ApkSummaryItem[]): ApkSummaryItem[] {
+  const byPath = new Map<string, ApkSummaryItem>();
+  for (const item of local) {
+    byPath.set(item.path, item);
+  }
+  for (const item of remote) {
+    byPath.set(item.path, item);
+  }
+  return Array.from(byPath.values()).sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+}
+
+export function mergeRemoteAndLocalFiles(
+  remoteEntries: FileEntry[],
+  localEntries: FileEntry[],
+  opts: { sortBy?: string; sortDir?: string } = {},
+): FileEntry[] {
+  if (localEntries.length === 0) return remoteEntries;
+  const byPath = new Map<string, FileEntry>();
+  for (const entry of remoteEntries) {
+    byPath.set(entry.path, entry);
+  }
+  let addedAny = false;
+  for (const entry of localEntries) {
+    if (!byPath.has(entry.path)) {
+      byPath.set(entry.path, entry);
+      addedAny = true;
+    }
+  }
+  if (!addedAny) return remoteEntries;
+  const merged = Array.from(byPath.values());
+  const dir = opts.sortDir === 'desc' ? -1 : 1;
+  merged.sort((a, b) => {
+    if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+    if (opts.sortBy === 'size') return (a.size - b.size) * dir;
+    if (opts.sortBy === 'modified') return a.modifiedAt.localeCompare(b.modifiedAt) * dir;
+    return a.name.localeCompare(b.name) * dir;
+  });
+  return merged;
+}
+
 export async function parseApiJsonResponse<T>(res: Response): Promise<T> {
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   const rawText = await res.text();
@@ -165,6 +217,35 @@ async function withLocalFallback<T>(remoteCall: () => Promise<T>, localCall: () 
   } catch (err) {
     if (isBackendUnavailableError(err)) {
       workstationMode = 'local';
+      return await localCall();
+    }
+    throw err;
+  }
+}
+
+/**
+ * Like withLocalFallback, but if the remote backend is reachable yet does not have
+ * a locally-cached file/APK (e.g. uploaded in On-Device Mode before connecting a backend),
+ * transparently serves that single item from localWorkstation without taking the backend offline.
+ */
+async function withHybridItemFallback<T>(
+  remoteCall: () => Promise<T>,
+  localCall: () => T | Promise<T>,
+  canServeLocally: () => boolean,
+): Promise<T> {
+  if (workstationMode === 'local') {
+    return await localCall();
+  }
+  try {
+    const result = await remoteCall();
+    workstationMode = 'remote';
+    return result;
+  } catch (err) {
+    if (isBackendUnavailableError(err)) {
+      workstationMode = 'local';
+      return await localCall();
+    }
+    if (isRemoteNotFoundError(err) && canServeLocally()) {
       return await localCall();
     }
     throw err;
@@ -290,7 +371,15 @@ export const api = {
         throw new ApiBackendUnavailableError();
       }
       workstationMode = 'remote';
-      return data;
+      const mergedApks = mergeRemoteAndLocalApks(data.stats.apks || [], localWorkstation.listApks().apks);
+      return {
+        ...data,
+        stats: {
+          ...data.stats,
+          apks: mergedApks,
+          apkCount: mergedApks.length,
+        },
+      };
     } catch (err) {
       if (isBackendUnavailableError(err)) {
         workstationMode = 'local';
@@ -309,7 +398,20 @@ export const api = {
     });
     if (opts.filter) qs.set('filter', opts.filter);
     return withLocalFallback(
-      () => apiJson<{ path: string; parentPath: string | null; entries: FileEntry[] }>(`/api/files/list?${qs}`),
+      async () => {
+        const remote = await apiJson<{ path: string; parentPath: string | null; entries: FileEntry[] }>(
+          `/api/files/list?${qs}`,
+        );
+        try {
+          const local = localWorkstation.listFiles(path, opts);
+          return {
+            ...remote,
+            entries: mergeRemoteAndLocalFiles(remote.entries, local.entries, opts),
+          };
+        } catch {
+          return remote;
+        }
+      },
       () => localWorkstation.listFiles(path, opts),
     );
   },
@@ -368,20 +470,32 @@ export const api = {
     ),
 
   deleteEntry: (path: string, permanent = false) =>
-    withLocalFallback(
-      () =>
-        apiJson<{ deleted: boolean; recycleEntry?: RecycleBinEntry }>('/api/files/delete', {
+    withHybridItemFallback(
+      async () => {
+        const res = await apiJson<{ deleted: boolean; recycleEntry?: RecycleBinEntry }>('/api/files/delete', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ path, permanent }),
-        }),
+        });
+        // Keep local mirror in sync so deleted APKs/files do not resurrect
+        if (localWorkstation.hasEntry(path)) {
+          try {
+            localWorkstation.deleteEntry(path, true);
+          } catch {
+            // ignore
+          }
+        }
+        return res;
+      },
       () => localWorkstation.deleteEntry(path, permanent),
+      () => localWorkstation.hasEntry(path),
     ),
 
   getFileProperties: (path: string) =>
-    withLocalFallback(
+    withHybridItemFallback(
       () => apiJson<FileProperties>(`/api/files/properties?path=${encodeURIComponent(path)}`),
       () => localWorkstation.getFileProperties(path),
+      () => localWorkstation.hasEntry(path),
     ),
 
   searchFiles: (q: string, path = '', content = true) =>
@@ -394,12 +508,13 @@ export const api = {
     ),
 
   readHex: (path: string, offset = 0, length = 512) =>
-    withLocalFallback(
+    withHybridItemFallback(
       () =>
         apiJson<{ path: string; totalSize: number; offset: number; length: number; bytes: number[] }>(
           `/api/files/hex?path=${encodeURIComponent(path)}&offset=${offset}&length=${length}`,
         ),
       () => localWorkstation.readHex(path, offset, length),
+      () => localWorkstation.hasEntry(path),
     ),
 
   patchHex: (path: string, offset: number, bytes: number[]) =>
@@ -433,18 +548,24 @@ export const api = {
         if (file.size > MAX_UPLOAD_SIZE_BYTES) {
           throw new Error('File exceeds the 2 GB maximum upload limit.');
         }
-        if (file.size > CHUNK_UPLOAD_THRESHOLD_BYTES || /\.(apk|apks|xapk)$/i.test(file.name)) {
-          return uploadViaChunks<{ path: string; size: number }>(file, {
+        const isApkLike = /\.(apk|apks|xapk)$/i.test(file.name);
+        let res: { path: string; size: number };
+        if (file.size > CHUNK_UPLOAD_THRESHOLD_BYTES || isApkLike) {
+          res = await uploadViaChunks<{ path: string; size: number }>(file, {
             targetDir,
             analyzeApk: false,
             onProgress,
           });
+        } else {
+          const form = new FormData();
+          form.append('file', file);
+          form.append('targetDir', targetDir);
+          res = await apiJson<{ path: string; size: number }>('/api/files/upload', { method: 'POST', body: form });
+          onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
         }
-        const form = new FormData();
-        form.append('file', file);
-        form.append('targetDir', targetDir);
-        const res = await apiJson<{ path: string; size: number }>('/api/files/upload', { method: 'POST', body: form });
-        onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+        if (isApkLike) {
+          await localWorkstation.mirrorUploadedApkFile(file, res.path).catch(() => {});
+        }
         return res;
       },
       async () => {
@@ -525,12 +646,13 @@ export const api = {
       () => localWorkstation.getArchiveFormats(),
     ),
   inspectArchive: (path: string) =>
-    withLocalFallback(
+    withHybridItemFallback(
       () => apiJson<ArchiveInspection>(`/api/archives/inspect?path=${encodeURIComponent(path)}`),
       () => localWorkstation.inspectArchive(path),
+      () => localWorkstation.hasEntry(path),
     ),
   extractArchive: (archivePath: string, destDir: string) =>
-    withLocalFallback(
+    withHybridItemFallback(
       () =>
         apiJson<{ destination: string; extractedFiles: number; skippedUnsafe: number }>('/api/archives/extract', {
           method: 'POST',
@@ -538,6 +660,7 @@ export const api = {
           body: JSON.stringify({ archivePath, destDir }),
         }),
       () => localWorkstation.extractArchive(archivePath, destDir),
+      () => localWorkstation.hasEntry(archivePath),
     ),
   createArchive: (sourcePaths: string[], outputPath: string, level: 0 | 1 | 6 | 9 = 6) =>
     withLocalFallback(
@@ -550,10 +673,15 @@ export const api = {
       () => localWorkstation.createArchive(sourcePaths, outputPath, level),
     ),
 
-  // APK Workshop & Tap-to-Code
+  // APK Workshop & Tap-to-Code (Hybrid local + remote so uploaded APKs never disappear on backend connect/reset)
   listApks: () =>
     withLocalFallback(
-      () => apiJson<{ apks: { path: string; name: string; size: number; modifiedAt: string }[] }>('/api/apk/list'),
+      async () => {
+        const remote = await apiJson<{ apks: ApkSummaryItem[] }>('/api/apk/list');
+        return {
+          apks: mergeRemoteAndLocalApks(remote.apks || [], localWorkstation.listApks().apks),
+        };
+      },
       () => localWorkstation.listApks(),
     ),
   uploadApk: async (file: File, onProgress?: (progress: UploadProgressInfo) => void) =>
@@ -562,11 +690,13 @@ export const api = {
         if (file.size > MAX_UPLOAD_SIZE_BYTES) {
           throw new Error('APK exceeds the 2 GB maximum upload limit.');
         }
-        return uploadViaChunks<{ path: string; report: ApkAnalysisReport }>(file, {
+        const res = await uploadViaChunks<{ path: string; report: ApkAnalysisReport }>(file, {
           targetDir: 'apks',
           analyzeApk: true,
           onProgress,
         });
+        await localWorkstation.mirrorUploadedApkFile(file, res.path).catch(() => {});
+        return res;
       },
       async () => {
         const res = await localWorkstation.uploadApk(file);
@@ -575,7 +705,7 @@ export const api = {
       },
     ),
   analyzeApk: (apkPath: string) =>
-    withLocalFallback(
+    withHybridItemFallback(
       () =>
         apiJson<{ report: ApkAnalysisReport }>('/api/apk/analyze', {
           method: 'POST',
@@ -583,9 +713,10 @@ export const api = {
           body: JSON.stringify({ apkPath }),
         }),
       () => localWorkstation.analyzeApk(apkPath),
+      () => localWorkstation.hasEntry(apkPath),
     ),
   readApkEntry: (apkPath: string, entryPath: string) =>
-    withLocalFallback(
+    withHybridItemFallback(
       () =>
         apiJson<{
           entryPath: string;
@@ -595,9 +726,10 @@ export const api = {
           content: string;
         }>(`/api/apk/entry?apkPath=${encodeURIComponent(apkPath)}&entryPath=${encodeURIComponent(entryPath)}`),
       () => localWorkstation.readApkEntry(apkPath, entryPath),
+      () => localWorkstation.hasEntry(apkPath),
     ),
   traceApkElement: (apkId: string, layoutFile: string, nodeId: string) =>
-    withLocalFallback(
+    withHybridItemFallback(
       () =>
         apiJson<{ trace: TapToCodeTrace }>('/api/apk/trace', {
           method: 'POST',
@@ -605,6 +737,7 @@ export const api = {
           body: JSON.stringify({ apkId, layoutFile, nodeId }),
         }),
       () => localWorkstation.traceApkElement(apkId, layoutFile, nodeId),
+      () => localWorkstation.hasAnalyzedApk(apkId),
     ),
   repackageApk: (
     apkId: string,
@@ -612,7 +745,7 @@ export const api = {
     signerAlias = 'aimanager-dev-key',
     resourceOverrides?: Record<string, string>,
   ) =>
-    withLocalFallback(
+    withHybridItemFallback(
       () =>
         apiJson<{
           outputPath: string;
@@ -628,6 +761,7 @@ export const api = {
           body: JSON.stringify({ apkId, modifications, signerAlias, resourceOverrides }),
         }),
       () => localWorkstation.repackageApk(apkId, modifications, signerAlias),
+      () => localWorkstation.hasAnalyzedApk(apkId),
     ),
 
   // Execution & Build Center

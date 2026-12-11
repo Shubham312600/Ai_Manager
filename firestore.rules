@@ -78,6 +78,27 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidChatMessage(data, userId) {
+      return data.keys().hasAll(['ownerId', 'role', 'content', 'model', 'error', 'clientTimestamp', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'role', 'content', 'model', 'error', 'clientTimestamp', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.role is string
+        && data.role in ['user', 'assistant']
+        && data.content is string
+        && data.content.size() <= 8000
+        && data.model is string
+        && data.model.size() <= 80
+        && data.error is string
+        && data.error.size() <= 1000
+        && data.clientTimestamp is string
+        && data.clientTimestamp.size() >= 1 && data.clientTimestamp.size() <= 64
+        && data.createdAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
       allow list: if false;
@@ -121,6 +142,18 @@ service cloud.firestore {
           && incoming().createdAt == request.time;
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(auditId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /chatMessages/{messageId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(messageId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(messageId)
+          && isValidChatMessage(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(messageId) && existing().ownerId == request.auth.uid;
       }
     }
   }

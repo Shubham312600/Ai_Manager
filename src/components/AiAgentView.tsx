@@ -11,6 +11,7 @@ import {
   Send,
   ShieldAlert,
   Sparkles,
+  Trash2,
   Wrench,
   X,
 } from 'lucide-react';
@@ -22,8 +23,16 @@ import type {
   StagedPatch,
 } from '../types/workstation';
 import { api } from '../services/api';
+import { clearCloudChatHistory, fetchCloudChatHistory, saveCloudChatMessage } from '../services/firebaseClient';
+import {
+  clearLocalChatHistory,
+  loadLocalChatHistory,
+  mergeChatHistories,
+  saveLocalChatHistory,
+} from '../utils/chatHistory';
 
 interface AiAgentViewProps {
+  userId?: string | null;
   initialPrompt: string | null;
   activeFile: string | null;
   activeProject: string;
@@ -51,6 +60,7 @@ const AGENT_TOOL_LIST = [
 ];
 
 export const AiAgentView: React.FC<AiAgentViewProps> = ({
+  userId = null,
   initialPrompt,
   activeFile,
   activeProject,
@@ -65,9 +75,55 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
   const [modelStatus, setModelStatus] = useState<GeminiModelStatus | null>(null);
   const [checkingModel, setCheckingModel] = useState(false);
 
-  const [messages, setMessages] = useState<AgentMessage[]>([]);
+  const [messages, setMessages] = useState<AgentMessage[]>(() => loadLocalChatHistory(userId));
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+
+  const appendPersistedMessage = useCallback(
+    (msg: AgentMessage) => {
+      setMessages((prev) => {
+        const next = [...prev, msg];
+        saveLocalChatHistory(next, userId);
+        return next;
+      });
+      if (userId) {
+        void saveCloudChatMessage(userId, msg).catch(() => {
+          // Keep local chat history intact even if Firestore sync is temporarily unavailable
+        });
+      }
+    },
+    [userId],
+  );
+
+  // Sync local + cloud chat history when userId changes or component remounts
+  useEffect(() => {
+    const localHistory = loadLocalChatHistory(userId);
+    setMessages(localHistory);
+    if (!userId) return;
+    let cancelled = false;
+    void fetchCloudChatHistory(userId)
+      .then((cloudHistory) => {
+        if (cancelled) return;
+        const merged = mergeChatHistories(loadLocalChatHistory(userId), cloudHistory);
+        setMessages(merged);
+        saveLocalChatHistory(merged, userId);
+      })
+      .catch(() => {
+        // Keep local history silently on offline / rules delay
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [userId]);
+
+  const handleClearChat = () => {
+    setMessages([]);
+    clearLocalChatHistory(userId);
+    if (userId) {
+      void clearCloudChatHistory(userId).catch(() => {});
+    }
+    onNotify('Cleared Gemini chat history');
+  };
 
   const [projectIndex, setProjectIndex] = useState<ProjectIndexMap | null>(null);
   const [loadingIndex, setLoadingIndex] = useState(false);
@@ -170,23 +226,23 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
     if (!input.trim() || sending || backendOffline) return;
     const promptText = input.trim();
     const userMsg: AgentMessage = {
-      id: `u_${Date.now()}`,
+      id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       role: 'user',
       content: promptText,
       timestamp: new Date().toISOString(),
     };
-    setMessages((prev) => [...prev, userMsg]);
+    const history = messages.slice(-20).map((m) => ({ role: m.role, content: m.content }));
+    appendPersistedMessage(userMsg);
     setInput('');
     setSending(true);
 
     try {
-      const history = messages.map((m) => ({ role: m.role, content: m.content }));
       const res = await api.chatWithAgent(promptText, history, {
         activeFile: activeFile ?? undefined,
         activeProject,
       });
       const assistantMsg: AgentMessage = {
-        id: `a_${Date.now()}`,
+        id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         role: 'assistant',
         content: res.reply,
         timestamp: new Date().toISOString(),
@@ -195,7 +251,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
         stagedPatchIds: res.stagedPatchIds,
         workflowStages: res.workflowStages,
       };
-      setMessages((prev) => [...prev, assistantMsg]);
+      appendPersistedMessage(assistantMsg);
       if (res.stagedPatchIds.length > 0) {
         await loadPatchesAndAudits();
         setSelectedPatchId(res.stagedPatchIds[0]);
@@ -203,16 +259,13 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gemini request failed';
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `err_${Date.now()}`,
-          role: 'assistant',
-          content: '',
-          error: msg,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
+      appendPersistedMessage({
+        id: `err_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        role: 'assistant',
+        content: '',
+        error: msg,
+        timestamp: new Date().toISOString(),
+      });
     } finally {
       setSending(false);
     }
@@ -224,31 +277,25 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
     setRepairing(true);
     setSubTab('agent');
     const target = repairTarget.trim();
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `u_${Date.now()}`,
-        role: 'user',
-        content: `Run & Self-Repair: ${target}`,
-        timestamp: new Date().toISOString(),
-      },
-    ]);
+    appendPersistedMessage({
+      id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      role: 'user',
+      content: `Run & Self-Repair: ${target}`,
+      timestamp: new Date().toISOString(),
+    });
     try {
       const res = await api.runAutoRepair(target);
       const execSummary = `Executed ${res.execution.command} → exit ${res.execution.exitCode ?? 'err'} (${res.execution.durationMs}ms)`;
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `a_${Date.now()}`,
-          role: 'assistant',
-          content: `${execSummary}\n\n${res.reply}`,
-          timestamp: new Date().toISOString(),
-          model: res.model,
-          toolCalls: res.toolCalls,
-          stagedPatchIds: res.stagedPatchIds,
-          workflowStages: res.workflowStages,
-        },
-      ]);
+      appendPersistedMessage({
+        id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        role: 'assistant',
+        content: `${execSummary}\n\n${res.reply}`,
+        timestamp: new Date().toISOString(),
+        model: res.model,
+        toolCalls: res.toolCalls,
+        stagedPatchIds: res.stagedPatchIds,
+        workflowStages: res.workflowStages,
+      });
       if (res.stagedPatchIds.length > 0) {
         await loadPatchesAndAudits();
         setSelectedPatchId(res.stagedPatchIds[0]);
@@ -256,16 +303,13 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Auto-repair failed';
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `err_${Date.now()}`,
-          role: 'assistant',
-          content: '',
-          error: msg,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
+      appendPersistedMessage({
+        id: `err_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        role: 'assistant',
+        content: '',
+        error: msg,
+        timestamp: new Date().toISOString(),
+      });
     } finally {
       setRepairing(false);
     }
@@ -432,6 +476,21 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
       {subTab === 'agent' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-8 bg-panel border border-slate-800 rounded-xl flex flex-col min-h-[540px]">
+            <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-slate-300">
+                Conversation History {messages.length > 0 ? `(${messages.length})` : ''}
+              </span>
+              {messages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleClearChat}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-rose-500/50 hover:text-rose-300"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  Clear Chat
+                </button>
+              )}
+            </div>
             <div className="flex-1 p-5 space-y-4 overflow-y-auto max-h-[540px]">
               {messages.length === 0 ? (
                 <div className="space-y-2 py-4">
