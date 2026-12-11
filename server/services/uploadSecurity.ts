@@ -162,7 +162,7 @@ export class UploadRateLimiter {
       window = { startedAt: now, windowMs, requests: 0 };
       this.windows.set(key, window);
     } else if (now < window.startedAt || now - window.startedAt >= windowMs) {
-      window = { startedAt: now, requests: 0 };
+      window = { startedAt: now, windowMs, requests: 0 };
       this.windows.set(key, window);
     }
 
