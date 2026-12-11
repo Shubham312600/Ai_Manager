@@ -11,6 +11,15 @@ const execFileAsync = promisify(execFile);
 const EXEC_TIMEOUT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 256 * 1024;
 
+export class ExecutionUnavailableError extends Error {
+  readonly status = 503;
+
+  constructor() {
+    super('Workspace execution is disabled until an isolated worker is configured.');
+    this.name = 'ExecutionUnavailableError';
+  }
+}
+
 let cachedRuntimes: DetectedRuntime[] | null = null;
 const executionHistory: ExecutionResult[] = [];
 
@@ -122,6 +131,7 @@ export function getExecutionHistory(): ExecutionResult[] {
 }
 
 export async function executeWorkspaceFile(relativeFilePath: string): Promise<ExecutionResult> {
+  throw new ExecutionUnavailableError();
   const absFile = resolveSafePath(relativeFilePath);
   const ext = path.extname(absFile).toLowerCase();
   const runtimes = await detectHostRuntimes();
@@ -257,6 +267,7 @@ const SAFE_TERMINAL_COMMANDS = new Set([
 ]);
 
 export async function runConfinedTerminalCommand(rawCommand: string, cwdRel = ''): Promise<ExecutionResult> {
+  throw new ExecutionUnavailableError();
   const trimmed = rawCommand.trim();
   if (!trimmed) throw new Error('Empty command');
 
