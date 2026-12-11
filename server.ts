@@ -1166,8 +1166,10 @@ async function startServer() {
     });
   }
 
-  const httpServer = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AI Manager workstation listening on http://localhost:${PORT}`);
+  // Keep the backend reachable only from the local machine until API authorization
+  // and isolated execution pass their security gates.
+  const httpServer = app.listen(PORT, '127.0.0.1', () => {
+    console.log(`AI Manager workstation listening on http://127.0.0.1:${PORT}`);
   });
   httpServer.requestTimeout = 0;
   httpServer.headersTimeout = 120_000;
