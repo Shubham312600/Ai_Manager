@@ -37,8 +37,8 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
   const [dexSearch, setDexSearch] = useState('');
 
   // Repackage / Dev Signing state
-  const [modEntryPath, setModEntryPath] = useState('assets/config.json');
-  const [modEntryContent, setModEntryContent] = useState('{\n  "environment": "rebuilt-dev",\n  "debugTrace": true\n}');
+  const [modEntryPath, setModEntryPath] = useState('');
+  const [modEntryContent, setModEntryContent] = useState('');
   const [signerAlias, setSignerAlias] = useState('aimanager-dev-key');
   const [repackageResult, setRepackageResult] = useState<{
     outputPath: string;
@@ -137,14 +137,20 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
           <select
             aria-label="Select imported APK"
             value={report?.originalPath ?? ''}
-            onChange={(e) => inspectApk(e.target.value)}
+            onChange={(e) => {
+              if (e.target.value) void inspectApk(e.target.value);
+            }}
             className="px-3 py-1.5 rounded-lg bg-panel border border-slate-800 text-xs font-mono text-slate-200 w-full sm:w-auto max-w-full sm:max-w-[300px] min-w-0 truncate"
           >
-            {apkList.map((a) => (
-              <option key={a.path} value={a.path}>
-                {a.name} ({formatBytes(a.size)})
-              </option>
-            ))}
+            {apkList.length === 0 ? (
+              <option value="">No APKs imported</option>
+            ) : (
+              apkList.map((a) => (
+                <option key={a.path} value={a.path}>
+                  {a.name} ({formatBytes(a.size)})
+                </option>
+              ))
+            )}
           </select>
 
           <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-xs font-medium text-slate-100 hover:border-cyan-500/50 cursor-pointer whitespace-nowrap">
@@ -186,6 +192,15 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
       </div>
 
       {loading && <div className="p-8 text-sm text-slate-400">Parsing binary APK structures (AXML, ARSC, DEX)...</div>}
+
+      {!loading && !report && (
+        <div className="bg-panel border border-slate-800 rounded-xl p-10 text-center space-y-3">
+          <p className="text-sm font-semibold text-slate-100">No Android APK Loaded</p>
+          <p className="text-xs text-slate-400 max-w-md mx-auto">
+            Click <strong>Import APK</strong> above to upload an Android <span className="font-mono">.apk</span> file from your device for binary manifest decoding, DEX class inspection, Tap-to-Code layout tracing, and working-copy repackaging.
+          </p>
+        </div>
+      )}
 
       {!loading && report && mode === 'workshop' && (
         <div className="space-y-5">

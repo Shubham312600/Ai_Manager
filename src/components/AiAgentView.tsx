@@ -71,13 +71,13 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
 
   const [projectIndex, setProjectIndex] = useState<ProjectIndexMap | null>(null);
   const [loadingIndex, setLoadingIndex] = useState(false);
-  const [repairTarget, setRepairTarget] = useState('projects/script-lab/benchmark.js');
+  const [repairTarget, setRepairTarget] = useState(activeFile || '');
   const [repairing, setRepairing] = useState(false);
 
   const [patches, setPatches] = useState<StagedPatch[]>([]);
   const [selectedPatchId, setSelectedPatchId] = useState<string | null>(null);
 
-  const [auditTarget, setAuditTarget] = useState(activeProject || 'projects/pulse-web-app');
+  const [auditTarget, setAuditTarget] = useState(activeProject || '');
   const [auditing, setAuditing] = useState(false);
   const [audits, setAudits] = useState<ProjectAuditReport[]>([]);
 
@@ -434,27 +434,10 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
           <div className="lg:col-span-8 bg-panel border border-slate-800 rounded-xl flex flex-col min-h-[540px]">
             <div className="flex-1 p-5 space-y-4 overflow-y-auto max-h-[540px]">
               {messages.length === 0 ? (
-                <div className="space-y-4 py-4">
+                <div className="space-y-2 py-4">
                   <p className="text-sm text-slate-300">
-                    Give a technical engineering task. The agent will inspect the real project map and files, stage conflict-checked diffs for your approval, run sandboxed verification, and report honestly.
+                    Enter an engineering task below. The agent inspects your real workspace files, stages conflict-checked diffs for manual approval, runs sandboxed verification, and reports actual tool output.
                   </p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {[
-                      'Build the project index for projects/pulse-web-app, inspect its entry files, and propose a targeted patch with line references.',
-                      'Run projects/script-lab/benchmark.js, inspect host build capabilities, and report verified execution output.',
-                      'Inspect apks/fieldops_sample_v1.apk and trace its main layout button to candidate DEX handler methods with evidence.',
-                      'Create a checkpoint for projects/script-lab and audit MainActivity.kt for lifecycle or null-safety defects.',
-                    ].map((starter) => (
-                      <button
-                        key={starter}
-                        type="button"
-                        onClick={() => setInput(starter)}
-                        className="text-left p-3 rounded-lg bg-canvas border border-slate-800 text-xs text-slate-300 hover:border-cyan-500/50 transition-colors"
-                      >
-                        {starter}
-                      </button>
-                    ))}
-                  </div>
                 </div>
               ) : (
                 messages.map((m) => (
@@ -598,7 +581,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                   aria-label="Workspace file to execute and repair"
                   value={repairTarget}
                   onChange={(e) => setRepairTarget(e.target.value)}
-                  placeholder="projects/script-lab/benchmark.js"
+                  placeholder="Workspace file path to run"
                   className="flex-1 min-w-0 px-2.5 py-1.5 rounded bg-canvas border border-slate-700 font-mono text-[11px] text-slate-100"
                 />
                 <button
@@ -627,7 +610,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                   Active File: <span className="font-mono text-slate-200">{activeFile ?? 'None'}</span>
                 </p>
                 <p>
-                  Active Project: <span className="font-mono text-slate-200">{activeProject}</span>
+                  Active Project: <span className="font-mono text-slate-200">{activeProject || 'None'}</span>
                 </p>
               </div>
             </div>
@@ -796,8 +779,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
 
           {audits.length === 0 ? (
             <div className="bg-panel border border-slate-800 rounded-xl p-8 text-xs text-slate-400">
-              No audit reports yet. Select a workspace folder such as <span className="font-mono text-cyan-300">projects/pulse-web-app</span> or{' '}
-              <span className="font-mono text-cyan-300">projects/script-lab</span> and click <strong>Run Project Audit</strong>.
+              No audit reports yet. Enter a workspace folder or file path above and click <strong>Run Project Audit</strong>.
             </div>
           ) : (
             audits.map((rep) => (

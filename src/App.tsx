@@ -33,7 +33,7 @@ import type {
   StorageBreakdown,
   UserBookmark,
 } from './types/workstation';
-import { api, isBackendUnavailableError } from './services/api';
+import { api, getWorkstationMode, isBackendUnavailableError } from './services/api';
 import {
   completePendingRedirectSignIn,
   connectGoogleDrive,
@@ -112,12 +112,7 @@ const NAV_GROUPS: NavGroup[] = [
 ];
 
 const LOCAL_BOOKMARKS_KEY = 'ai_manager_bookmarks_v1';
-
-const DEFAULT_BOOKMARKS: UserBookmark[] = [
-  { id: 'bm_pulse', label: 'Pulse Web App', path: 'projects/pulse-web-app', kind: 'folder', createdAt: new Date().toISOString() },
-  { id: 'bm_scripts', label: 'Script Lab', path: 'projects/script-lab', kind: 'folder', createdAt: new Date().toISOString() },
-  { id: 'bm_apk', label: 'FieldOps Sample APK', path: 'apks/fieldops_sample_v1.apk', kind: 'apk', createdAt: new Date().toISOString() },
-];
+const LEGACY_DUMMY_BOOKMARK_IDS = new Set(['bm_pulse', 'bm_scripts', 'bm_apk']);
 
 export default function App() {
   const [destination, setDestination] = useState<DestinationId>('home');
@@ -145,11 +140,11 @@ export default function App() {
   const [loadingOverview, setLoadingOverview] = useState(true);
   const [backendOffline, setBackendOffline] = useState(false);
 
-  const [activeProject, setActiveProject] = useState('projects/pulse-web-app');
-  const [activeFile, setActiveFile] = useState<string | null>('projects/pulse-web-app/index.html');
+  const [activeProject, setActiveProject] = useState('');
+  const [activeFile, setActiveFile] = useState<string | null>(null);
   const [codeStudioMode, setCodeStudioMode] = useState<'editor' | 'preview' | 'hex' | 'compare' | 'registry'>('editor');
-  const [activeApkPath, setActiveApkPath] = useState<string | null>('apks/fieldops_sample_v1.apk');
-  const [activeArchivePath, setActiveArchivePath] = useState<string | null>('apks/fieldops_sample_v1.apk');
+  const [activeApkPath, setActiveApkPath] = useState<string | null>(null);
+  const [activeArchivePath, setActiveArchivePath] = useState<string | null>(null);
   const [aiInitialPrompt, setAiInitialPrompt] = useState<string | null>(null);
   const [dualPaneDefault, setDualPaneDefault] = useState(true);
   const [themePreference, setThemePreference] = useState<ThemePreference>(() => getStoredTheme());
@@ -161,9 +156,15 @@ export default function App() {
   const [bookmarks, setBookmarks] = useState<UserBookmark[]>(() => {
     try {
       const saved = localStorage.getItem(LOCAL_BOOKMARKS_KEY);
-      return saved ? (JSON.parse(saved) as UserBookmark[]) : DEFAULT_BOOKMARKS;
+      if (!saved) return [];
+      const parsed = JSON.parse(saved) as UserBookmark[];
+      const cleaned = parsed.filter((b) => !LEGACY_DUMMY_BOOKMARK_IDS.has(b.id));
+      if (cleaned.length !== parsed.length) {
+        localStorage.setItem(LOCAL_BOOKMARKS_KEY, JSON.stringify(cleaned));
+      }
+      return cleaned;
     } catch {
-      return DEFAULT_BOOKMARKS;
+      return [];
     }
   });
 
@@ -183,7 +184,11 @@ export default function App() {
     try {
       const data = await api.getOverview();
       setOverview(data);
-      setBackendOffline(false);
+      setBackendOffline(getWorkstationMode() === 'local');
+      setActiveProject((curr) => {
+        if (curr && data.stats.projects.some((p) => p.path === curr)) return curr;
+        return data.stats.projects[0]?.path ?? '';
+      });
     } catch (err) {
       if (isBackendUnavailableError(err)) {
         setBackendOffline(true);
@@ -263,15 +268,21 @@ export default function App() {
   );
 
   const handleOpenProject = useCallback(
-    (projectPath: string) => {
+    async (projectPath: string) => {
       setActiveProject(projectPath);
-      if (projectPath.includes('pulse-web-app')) {
-        handleOpenInCodeStudio('projects/pulse-web-app/index.html', 'editor');
-      } else if (projectPath.includes('script-lab')) {
-        handleOpenInCodeStudio('projects/script-lab/benchmark.js', 'editor');
-      } else {
-        navigate('files');
+      try {
+        const listing = await api.listFiles(projectPath);
+        const preferred =
+          listing.entries.find((e) => !e.isDirectory && /^index\.html$/i.test(e.name)) ??
+          listing.entries.find((e) => !e.isDirectory && (e.mimeCategory === 'code' || e.mimeCategory === 'text'));
+        if (preferred) {
+          handleOpenInCodeStudio(preferred.path, 'editor');
+          return;
+        }
+      } catch {
+        // Fall through to File Manager if directory listing fails
       }
+      navigate('files');
     },
     [handleOpenInCodeStudio, navigate],
   );
@@ -513,9 +524,9 @@ export default function App() {
       {/* Bottom Workspace Footprint */}
       {(!sidebarCollapsed || isMobileDrawer) && (
         <div className="p-3 border-t border-slate-800/90 text-[11px] font-mono text-slate-500 flex items-center justify-between">
-          <span className="truncate">{overview?.activeModel || 'gemini-3.5-flash-lite'}</span>
+          <span className="truncate">{backendOffline ? 'on-device mode' : overview?.activeModel || 'gemini-3.5-flash-lite'}</span>
           <span className="text-slate-400 tabular-nums shrink-0">
-            {overview?.stats ? `${overview.stats.projectCount ?? 0} proj` : backendOffline ? 'offline' : '...'}
+            {overview?.stats ? `${overview.stats.projectCount ?? 0} proj` : '...'}
           </span>
         </div>
       )}
@@ -563,7 +574,7 @@ export default function App() {
 
           {/* Zone 2: Active Workspace Context */}
           <div className="hidden md:flex items-center gap-2 text-xs font-mono text-slate-400 min-w-0 truncate">
-            <span className="truncate">{activeFile || activeProject}</span>
+            <span className="truncate">{activeFile || activeProject || 'workspace'}</span>
           </div>
 
           {/* Zone 3: Theme Switcher, Primary Action & Account */}

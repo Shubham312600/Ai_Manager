@@ -18,7 +18,8 @@ import {
 } from 'lucide-react';
 import type { DetectedRuntime, ExecutionResult, FileEntry } from '../types/workstation';
 import { detectLanguageByFilename, mergeRuntimesWithRegistry } from '../data/languageRegistry';
-import { api, formatBytes, resolveApiUrl } from '../services/api';
+import { api, formatBytes, getWorkstationMode, resolveApiUrl } from '../services/api';
+import { localWorkstation } from '../services/localWorkstation';
 
 interface OpenTab {
   path: string;
@@ -50,7 +51,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   onNotify,
 }) => {
   const [subMode, setSubMode] = useState<'editor' | 'preview' | 'hex' | 'compare' | 'registry'>(initialMode);
-  const [explorerDir, setExplorerDir] = useState('projects/pulse-web-app');
+  const [explorerDir, setExplorerDir] = useState('projects');
   const [explorerEntries, setExplorerEntries] = useState<FileEntry[]>([]);
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
@@ -69,15 +70,15 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   const [lastRun, setLastRun] = useState<ExecutionResult | null>(null);
 
   // Hex editor state
-  const [hexPath, setHexPath] = useState<string>('apks/fieldops_sample_v1.apk');
+  const [hexPath, setHexPath] = useState<string>('');
   const [hexData, setHexData] = useState<{ totalSize: number; offset: number; bytes: number[] } | null>(null);
   const [hexOffsetInput, setHexOffsetInput] = useState('0');
   const [selectedByteIdx, setSelectedByteIdx] = useState<number | null>(null);
   const [byteEditHex, setByteEditHex] = useState('');
 
   // Diff compare state
-  const [compareLeft, setCompareLeft] = useState('projects/pulse-web-app/index.html');
-  const [compareRight, setCompareRight] = useState('projects/pulse-web-app/app.js');
+  const [compareLeft, setCompareLeft] = useState('');
+  const [compareRight, setCompareRight] = useState('');
   const [diffOutput, setDiffOutput] = useState<string | null>(null);
 
   // Registry filter
@@ -129,7 +130,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   );
 
   useEffect(() => {
-    loadExplorer('projects/pulse-web-app');
+    loadExplorer('projects');
   }, [loadExplorer]);
 
   useEffect(() => {
@@ -141,8 +142,6 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
         setSubMode(initialMode);
         openFileTab(initialFilePath);
       }
-    } else if (tabs.length === 0) {
-      openFileTab('projects/pulse-web-app/index.html');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialFilePath, initialMode]);
@@ -308,17 +307,31 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
     }
   };
 
-  const previewUrl = useMemo(() => {
+  const previewTargetPath = useMemo(() => {
     if (!activeTab) return null;
     if (activeTab.name.endsWith('.html') || activeTab.name.endsWith('.htm')) {
-      return resolveApiUrl(`/api/preview/${activeTab.path}?v=${previewRefreshKey}`);
+      return activeTab.path;
     }
     const projectMatch = activeTab.path.match(/^(projects\/[^/]+)\/.+\.(css|js|mjs|svg)$/i);
     if (projectMatch) {
-      return resolveApiUrl(`/api/preview/${projectMatch[1]}/index.html?v=${previewRefreshKey}`);
+      return `${projectMatch[1]}/index.html`;
     }
     return null;
-  }, [activeTab, previewRefreshKey]);
+  }, [activeTab]);
+
+  const isLocalMode = getWorkstationMode() === 'local';
+
+  const localPreviewHtml = useMemo(() => {
+    if (!isLocalMode || !previewTargetPath) return null;
+    // Reference previewRefreshKey so Reload Preview recomputes
+    void previewRefreshKey;
+    return localWorkstation.buildLocalPreviewHtml(previewTargetPath);
+  }, [isLocalMode, previewTargetPath, previewRefreshKey]);
+
+  const previewUrl = useMemo(() => {
+    if (isLocalMode || !previewTargetPath) return null;
+    return resolveApiUrl(`/api/preview/${previewTargetPath}?v=${previewRefreshKey}`);
+  }, [isLocalMode, previewTargetPath, previewRefreshKey]);
 
   const lines = activeTab ? activeTab.content.split(/\r?\n/) : [];
 
@@ -627,7 +640,17 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               Reload Preview
             </button>
           </div>
-          {previewUrl ? (
+          {localPreviewHtml ? (
+            <div className="bg-panel border border-slate-800 rounded-xl overflow-hidden h-[560px]">
+              <iframe
+                key={previewRefreshKey}
+                title="AI Manager Live Web Preview"
+                srcDoc={localPreviewHtml}
+                sandbox="allow-scripts allow-forms"
+                className="w-full h-full bg-canvas"
+              />
+            </div>
+          ) : previewUrl ? (
             <div className="bg-panel border border-slate-800 rounded-xl overflow-hidden h-[560px]">
               <iframe
                 title="AI Manager Live Web Preview"
@@ -640,7 +663,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
             <div className="bg-panel border border-slate-800 rounded-xl p-8 text-sm text-slate-400 space-y-2">
               <p className="text-slate-200 font-medium">Live Preview Unavailable for Active File</p>
               <p>
-                Open an HTML/CSS/JS web project (such as <span className="font-mono text-cyan-300">projects/pulse-web-app/index.html</span>) for live browser preview. For Android APKs, use <strong>APK Explorer</strong> to inspect decoded layouts.
+                Open an HTML, CSS, or JavaScript file from a web project in your workspace for live browser preview. For Android APKs, use <strong>APK Explorer</strong> to inspect decoded layouts.
               </p>
             </div>
           )}

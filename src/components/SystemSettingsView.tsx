@@ -22,7 +22,13 @@ import {
   UserCircle2,
 } from 'lucide-react';
 import type { GeminiModelStatus, PluginManifest } from '../types/workstation';
-import { api, getApiBaseUrl, setApiBaseUrl } from '../services/api';
+import {
+  api,
+  getApiBaseUrl,
+  isAiStudioPreviewUrl,
+  setApiBaseUrl,
+  testRemoteBackendConnection,
+} from '../services/api';
 import { FIREBASE_PROJECT_ID, isNativeCapacitorApp, sendPasswordReset } from '../services/firebaseClient';
 import type { ThemePreference } from '../utils/theme';
 
@@ -380,31 +386,55 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
     );
   }
 
+  const previewUrlWarning = isAiStudioPreviewUrl(backendUrlInput);
+
   const backendServerCard = (
     <section
       className={`bg-slate-900/90 border rounded-lg p-5 space-y-4 ${
-        backendOffline ? 'border-amber-500/60' : 'border-slate-800'
+        backendOffline ? 'border-cyan-500/50' : 'border-slate-800'
       }`}
     >
       <div className="flex items-start gap-2.5">
-        <Smartphone className={`w-5 h-5 shrink-0 mt-0.5 ${backendOffline ? 'text-amber-400' : 'text-cyan-400'}`} />
+        <Smartphone className="w-5 h-5 shrink-0 mt-0.5 text-cyan-400" />
         <div>
           <h3 className="text-sm font-semibold text-slate-100">Android APK &amp; Backend Server URL</h3>
           <p className="text-xs text-slate-400 mt-0.5">
             {backendOffline
-              ? 'Backend server is not connected yet. Enter your hosted AI Manager server URL below to enable workspace files, APK analysis, terminal execution, and Gemini AI.'
-              : 'Package ID: com.aimanager.workstation · Connect an installed Android APK to your deployed AI Manager backend.'}
+              ? 'On-Device Standalone Mode is active — local files, Code Studio, Archives, APK Inspector, Checkpoints, and Terminal work directly on your device without a server URL. Only enter a public deployed Cloud Run URL if you need server-side Gemini AI or host Python/Node/GCC runtimes.'
+              : 'Package ID: com.aimanager.workstation · Connected to workstation backend server.'}
           </p>
         </div>
       </div>
 
+      {previewUrlWarning && (
+        <div className="rounded-md border border-amber-500/40 bg-amber-950/30 p-3 text-xs text-amber-200 flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <span>
+            AI Studio preview URLs (<span className="font-mono">ais-pre-*.run.app</span> / <span className="font-mono">ais-dev-*.run.app</span>) require a signed-in Google browser session and cannot be called from an installed Android APK. Click <strong>Use On-Device Mode</strong> below to run locally, or deploy your backend to a public Cloud Run URL.
+          </span>
+        </div>
+      )}
+
       <form
-        onSubmit={(e) => {
+        onSubmit={async (e) => {
           e.preventDefault();
           try {
+            if (isAiStudioPreviewUrl(backendUrlInput)) {
+              onNotify(
+                'AI Studio preview URLs cannot connect from an Android APK. Clear the URL for On-Device Mode or use a public Cloud Run deployment URL.',
+                'error',
+              );
+              return;
+            }
             const saved = setApiBaseUrl(backendUrlInput);
             setBackendUrlInput(saved);
-            onNotify(saved ? `Connected API client to ${saved}` : 'Reset API client to same-origin web server');
+            if (!saved) {
+              onNotify('Switched to On-Device / same-origin mode');
+              onBackendUrlChanged();
+              return;
+            }
+            const probe = await testRemoteBackendConnection(saved);
+            onNotify(probe.message, probe.ok ? 'info' : 'error');
             onBackendUrlChanged();
           } catch (err) {
             onNotify(err instanceof Error ? err.message : 'Invalid server URL', 'error');
@@ -414,7 +444,7 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       >
         <label htmlFor="apk-backend-url" className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
           <Server className="w-3.5 h-3.5 text-cyan-400" />
-          Backend Server URL (for installed Android APK)
+          Optional Remote Backend Server URL
         </label>
         <div className="flex flex-wrap gap-2">
           <input
@@ -422,7 +452,7 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
             type="url"
             value={backendUrlInput}
             onChange={(e) => setBackendUrlInput(e.target.value)}
-            placeholder="Leave blank for web same-origin, or enter https://your-server-url"
+            placeholder="Leave blank for On-Device Mode, or enter deployed https:// URL"
             className="flex-1 min-w-[220px] bg-slate-950 border border-slate-700 rounded-md px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
           />
           <button
@@ -431,20 +461,18 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
           >
             Save &amp; Connect
           </button>
-          {backendUrlInput && (
-            <button
-              type="button"
-              onClick={() => {
-                setApiBaseUrl('');
-                setBackendUrlInput('');
-                onNotify('Reset API client to same-origin web server');
-                onBackendUrlChanged();
-              }}
-              className="px-3 py-2 rounded-md border border-slate-700 bg-slate-950 text-xs text-slate-300 hover:bg-slate-800 whitespace-nowrap"
-            >
-              Reset
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              setApiBaseUrl('');
+              setBackendUrlInput('');
+              onNotify('Using On-Device Standalone Mode');
+              onBackendUrlChanged();
+            }}
+            className="px-3 py-2 rounded-md border border-slate-700 bg-slate-950 text-xs text-slate-200 hover:bg-slate-800 whitespace-nowrap"
+          >
+            Use On-Device Mode
+          </button>
         </div>
       </form>
     </section>
@@ -652,7 +680,7 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
                     aria-label="Email address"
                     value={emailInput}
                     onChange={(e) => setEmailInput(e.target.value)}
-                    placeholder="developer@example.com"
+                    placeholder="Email address"
                     className="bg-slate-900 border border-slate-700 rounded-md px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
                   />
                   <input

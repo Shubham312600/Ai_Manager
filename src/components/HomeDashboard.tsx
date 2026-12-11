@@ -109,19 +109,19 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </div>
       </div>
 
-      {/* Standalone / Offline Backend Guidance (e.g., freshly installed Android APK) */}
+      {/* On-Device Standalone Mode Banner */}
       {backendOffline && (
         <section
           role="region"
-          aria-label="Backend server connection required"
-          className="bg-amber-950/35 border border-amber-500/40 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+          aria-label="On-Device Mode status"
+          className="bg-cyan-950/30 border border-cyan-500/35 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
         >
           <div className="flex items-start gap-3 min-w-0">
-            <Server className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+            <Server className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
             <div className="space-y-1 min-w-0">
-              <h2 className="text-sm font-semibold text-amber-100">Backend Server Not Connected</h2>
-              <p className="text-xs text-amber-200/80 leading-relaxed">
-                This app is running in standalone mode without a connected workstation server. Set your deployed backend URL in Settings to browse workspace files, inspect APKs, run scripts, and use the Gemini agent.
+              <h2 className="text-sm font-semibold text-slate-100">On-Device Standalone Mode Active</h2>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                File Manager, Code Studio, Live Preview, Archive Manager, APK Inspector, Checkpoints, and Terminal run locally on this device. Connect a deployed public backend URL in Settings only if you need server-side Gemini AI or host Python/Node/GCC runtimes.
               </p>
             </div>
           </div>
@@ -129,16 +129,16 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             <button
               type="button"
               onClick={() => onNavigate('settings')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-400 text-slate-950 text-xs font-semibold hover:bg-amber-300 transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 transition-colors whitespace-nowrap"
             >
               <Server className="w-3.5 h-3.5" />
-              Configure Server URL
+              Server Settings
             </button>
             {onRetryBackend && (
               <button
                 type="button"
                 onClick={onRetryBackend}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-amber-500/40 bg-slate-950/60 text-xs font-medium text-amber-200 hover:bg-slate-900 transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700 bg-slate-950/60 text-xs font-medium text-slate-200 hover:bg-slate-900 transition-colors whitespace-nowrap"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 Retry
@@ -247,26 +247,32 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               </button>
             </div>
             <div className="divide-y divide-slate-800/70">
-              {(stats?.apks ?? []).map((apk) => (
-                <div
-                  key={apk.path}
-                  className="flex items-center justify-between px-5 py-3.5 hover:bg-elevated/60 transition-colors"
-                >
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-slate-100 truncate">{apk.name}</p>
-                    <p className="text-xs text-slate-500 font-mono tabular-nums">
-                      {formatBytes(apk.size)} · {apk.path}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onInspectApk(apk.path)}
-                    className="px-3 py-1.5 rounded-lg text-xs font-medium bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/25 transition-colors whitespace-nowrap shrink-0"
-                  >
-                    Inspect &amp; Trace
-                  </button>
+              {(stats?.apks ?? []).length === 0 ? (
+                <div className="p-6 text-sm text-slate-400">
+                  No APKs imported yet. Open <strong>APK Workshop</strong> to upload and inspect an Android <span className="font-mono">.apk</span> package.
                 </div>
-              ))}
+              ) : (
+                (stats?.apks ?? []).map((apk) => (
+                  <div
+                    key={apk.path}
+                    className="flex items-center justify-between px-5 py-3.5 hover:bg-elevated/60 transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-slate-100 truncate">{apk.name}</p>
+                      <p className="text-xs text-slate-500 font-mono tabular-nums">
+                        {formatBytes(apk.size)} · {apk.path}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onInspectApk(apk.path)}
+                      className="px-3 py-1.5 rounded-lg text-xs font-medium bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/25 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      Inspect &amp; Trace
+                    </button>
+                  </div>
+                ))
+              )}
             </div>
           </section>
 
@@ -288,8 +294,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             </div>
             {(overview?.executionHistory ?? []).length === 0 ? (
               <div className="p-5 text-sm text-slate-400">
-                No scripts executed yet. Run <span className="font-mono text-slate-300">projects/script-lab/benchmark.js</span> or{' '}
-                <span className="font-mono text-slate-300">analyze.py</span> in Build Center.
+                No scripts executed yet. Create or upload a script in your workspace and run it from Build Center or Code Studio.
               </div>
             ) : (
               <div className="divide-y divide-slate-800/70">

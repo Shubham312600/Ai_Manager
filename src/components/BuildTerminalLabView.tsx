@@ -112,11 +112,16 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
 
   useEffect(() => {
     if (mode === 'build') {
-      void loadBuildInfo(activeProject || 'projects/script-lab');
+      const target = activeProject || projects[0]?.path || '';
+      if (target) {
+        void loadBuildInfo(target);
+      } else {
+        setBuildInfo(null);
+      }
     } else if (mode === 'lab') {
       void loadCheckpoints();
     }
-  }, [mode, activeProject, loadBuildInfo, loadCheckpoints]);
+  }, [mode, activeProject, projects, loadBuildInfo, loadCheckpoints]);
 
   const handleRunFile = async (filePath: string) => {
     setExecutingFile(filePath);
@@ -162,9 +167,14 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
       onNotify('Enter a checkpoint label before saving a snapshot.', 'error');
       return;
     }
+    const targetProject = activeProject || projects[0]?.path || '';
+    if (!targetProject) {
+      onNotify('Create a project folder in File Manager before saving a checkpoint.', 'error');
+      return;
+    }
     setCreatingCp(true);
     try {
-      await api.createCheckpoint(activeProject || 'projects/pulse-web-app', label, cpDesc.trim());
+      await api.createCheckpoint(targetProject, label, cpDesc.trim());
       setCpLabel('');
       setCpDesc('');
       onNotify(`Saved checkpoint "${label}"`);
@@ -197,10 +207,8 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
   // =========================================================================
   if (mode === 'build') {
     const detectedRuntimes = buildInfo?.availableRuntimes ?? runtimes;
-    const projectOptions =
-      projects.length > 0
-        ? projects.map((p) => p.path)
-        : ['projects/pulse-web-app', 'projects/script-lab'];
+    const projectOptions = projects.map((p) => p.path);
+    const selectedBuildProject = activeProject || projectOptions[0] || '';
 
     return (
       <div className="p-6 lg:p-8 space-y-6 max-w-7xl mx-auto">
@@ -217,23 +225,29 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
             </label>
             <select
               id="build-project-select"
-              value={activeProject}
+              value={selectedBuildProject}
+              disabled={projectOptions.length === 0}
               onChange={(e) => {
                 onSelectProject(e.target.value);
-                void loadBuildInfo(e.target.value);
+                if (e.target.value) void loadBuildInfo(e.target.value);
               }}
-              className="min-w-0 max-w-full bg-slate-900 border border-slate-700 rounded-md px-3 py-1.5 text-sm text-slate-100 font-mono focus:outline-none focus:border-cyan-500"
+              className="min-w-0 max-w-full bg-slate-900 border border-slate-700 rounded-md px-3 py-1.5 text-sm text-slate-100 font-mono focus:outline-none focus:border-cyan-500 disabled:opacity-60"
             >
-              {projectOptions.map((p) => (
-                <option key={p} value={p}>
-                  {p}
-                </option>
-              ))}
+              {projectOptions.length === 0 ? (
+                <option value="">No projects yet</option>
+              ) : (
+                projectOptions.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))
+              )}
             </select>
             <button
               type="button"
-              onClick={() => void loadBuildInfo(activeProject)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-700 bg-slate-900 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap"
+              disabled={!selectedBuildProject}
+              onClick={() => selectedBuildProject && void loadBuildInfo(selectedBuildProject)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-700 bg-slate-900 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingBuild ? 'animate-spin' : ''}`} />
               Refresh
@@ -299,18 +313,9 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
                   </div>
                 ) : (
                   <div className="text-xs text-slate-500 border border-dashed border-slate-800 rounded-md p-4">
-                    No directly executable `.js`, `.ts`, `.py`, or `.sh` scripts in this project folder. Switch to{' '}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSelectProject('projects/script-lab');
-                        void loadBuildInfo('projects/script-lab');
-                      }}
-                      className="text-cyan-400 hover:underline font-mono"
-                    >
-                      projects/script-lab
-                    </button>{' '}
-                    to run Node.js and Python benchmarks.
+                    {selectedBuildProject
+                      ? 'No directly executable .js, .ts, .py, or .sh scripts found in this project folder. Add a script in File Manager or Code Studio to run it here.'
+                      : 'No workspace projects yet. Create a folder under projects/ in File Manager to inspect and run project scripts.'}
                   </div>
                 )}
               </div>
@@ -615,16 +620,19 @@ export const BuildTerminalLabView: React.FC<BuildTerminalLabViewProps> = ({
           </label>
           <select
             id="cp-project"
-            value={activeProject}
+            value={activeProject || projects[0]?.path || ''}
+            disabled={projects.length === 0}
             onChange={(e) => onSelectProject(e.target.value)}
-            className="w-full bg-slate-950 border border-slate-700 rounded-md px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
+            className="w-full bg-slate-950 border border-slate-700 rounded-md px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500 disabled:opacity-60"
           >
-            {(projects.length > 0 ? projects.map((p) => p.path) : ['projects/pulse-web-app', 'projects/script-lab']).map(
-              (p) => (
-                <option key={p} value={p}>
-                  {p}
+            {projects.length === 0 ? (
+              <option value="">No projects yet</option>
+            ) : (
+              projects.map((p) => (
+                <option key={p.path} value={p.path}>
+                  {p.path}
                 </option>
-              ),
+              ))
             )}
           </select>
         </div>

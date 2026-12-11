@@ -17,7 +17,8 @@ import {
   Upload,
 } from 'lucide-react';
 import type { ArchiveInspection, FileEntry } from '../types/workstation';
-import { api, formatBytes, resolveApiUrl } from '../services/api';
+import { api, formatBytes, getWorkstationMode, resolveApiUrl } from '../services/api';
+import { localWorkstation } from '../services/localWorkstation';
 import { openGoogleDrivePicker, type PickedDriveFile } from '../services/googleWorkspace';
 
 interface DriveFileItem {
@@ -66,13 +67,13 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
     { format: string; extensions: string[]; inspect: boolean; extract: boolean; create: boolean; edit: boolean; note: string }[]
   >([]);
   const [archiveCandidates, setArchiveCandidates] = useState<FileEntry[]>([]);
-  const [selectedArchivePath, setSelectedArchivePath] = useState<string>(initialArchivePath || 'apks/fieldops_sample_v1.apk');
+  const [selectedArchivePath, setSelectedArchivePath] = useState<string>(initialArchivePath || '');
   const [inspection, setInspection] = useState<ArchiveInspection | null>(null);
   const [loadingArchive, setLoadingArchive] = useState(false);
-  const [extractDest, setExtractDest] = useState('projects/extracted_archive');
+  const [extractDest, setExtractDest] = useState('projects/extracted');
   const [extracting, setExtracting] = useState(false);
-  const [createSources, setCreateSources] = useState('projects/pulse-web-app');
-  const [createOutput, setCreateOutput] = useState('archives/pulse_web_backup.zip');
+  const [createSources, setCreateSources] = useState('');
+  const [createOutput, setCreateOutput] = useState('');
   const [createLevel, setCreateLevel] = useState<0 | 1 | 6 | 9>(6);
   const [creatingArchive, setCreatingArchive] = useState(false);
 
@@ -81,7 +82,7 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
   const [driveLoading, setDriveLoading] = useState(false);
   const [driveQuery, setDriveQuery] = useState('');
   const [newFolderName, setNewFolderName] = useState('');
-  const [uploadWorkspacePath, setUploadWorkspacePath] = useState('projects/pulse-web-app/index.html');
+  const [uploadWorkspacePath, setUploadWorkspacePath] = useState('');
   const [driveConnecting, setDriveConnecting] = useState(false);
   const [pendingDriveAction, setPendingDriveAction] = useState<
     | null
@@ -279,14 +280,22 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
         setNewFolderName('');
         onNotify(`Created Drive folder "${pendingDriveAction.name}"`);
       } else if (pendingDriveAction.type === 'upload') {
-        const downloadRes = await fetch(
-          resolveApiUrl(`/api/files/download?path=${encodeURIComponent(pendingDriveAction.workspacePath)}`),
-        );
-        if (!downloadRes.ok) {
-          const errBody = (await downloadRes.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errBody.error || `Failed to read local file (${downloadRes.status})`);
+        let fileBlob: Blob;
+        if (getWorkstationMode() === 'local') {
+          const bytes = localWorkstation.readFileBytes(pendingDriveAction.workspacePath);
+          const safeCopy = new Uint8Array(bytes.byteLength);
+          safeCopy.set(bytes);
+          fileBlob = new Blob([safeCopy.buffer], { type: 'application/octet-stream' });
+        } else {
+          const downloadRes = await fetch(
+            resolveApiUrl(`/api/files/download?path=${encodeURIComponent(pendingDriveAction.workspacePath)}`),
+          );
+          if (!downloadRes.ok) {
+            const errBody = (await downloadRes.json().catch(() => ({}))) as { error?: string };
+            throw new Error(errBody.error || `Failed to read local file (${downloadRes.status})`);
+          }
+          fileBlob = await downloadRes.blob();
         }
-        const fileBlob = await downloadRes.blob();
         const fileName = pendingDriveAction.workspacePath.split('/').pop() || 'workspace-file.bin';
         const formData = new FormData();
         formData.append(
@@ -414,7 +423,7 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
                   aria-label="Archive workspace path"
                   value={selectedArchivePath}
                   onChange={(e) => setSelectedArchivePath(e.target.value)}
-                  placeholder="apks/fieldops_sample_v1.apk"
+                  placeholder="Path to workspace archive or APK"
                   className="flex-1 bg-slate-950 border border-slate-700 rounded px-3 py-1.5 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
                 />
                 <button
@@ -828,7 +837,7 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
                   aria-label="Workspace file path to upload"
                   value={uploadWorkspacePath}
                   onChange={(e) => setUploadWorkspacePath(e.target.value)}
-                  placeholder="projects/pulse-web-app/index.html"
+                  placeholder="Workspace file path to upload"
                   className="flex-1 bg-slate-900 border border-slate-700 rounded px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
                 />
                 <button
@@ -1081,7 +1090,7 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
               id="net-host"
               value={newProfile.host}
               onChange={(e) => setNewProfile((p) => ({ ...p, host: e.target.value }))}
-              placeholder="sftp.internal.example.com"
+              placeholder="Hostname or endpoint URL"
               className="w-full bg-slate-950 border border-slate-700 rounded px-3 py-1.5 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
             />
           </div>
@@ -1093,7 +1102,7 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
               id="net-user"
               value={newProfile.username}
               onChange={(e) => setNewProfile((p) => ({ ...p, username: e.target.value }))}
-              placeholder="deploy"
+              placeholder="Username"
               className="w-full bg-slate-950 border border-slate-700 rounded px-3 py-1.5 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
             />
           </div>

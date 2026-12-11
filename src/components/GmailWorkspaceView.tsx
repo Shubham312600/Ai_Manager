@@ -383,7 +383,7 @@ export const GmailWorkspaceView: React.FC<GmailWorkspaceViewProps> = ({
                   aria-label="Recipient email"
                   value={composeTo}
                   onChange={(e) => setComposeTo(e.target.value)}
-                  placeholder="To: recipient@example.com"
+                  placeholder="To: recipient email address"
                   className="bg-slate-950 border border-slate-700 rounded px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
                 />
                 <input

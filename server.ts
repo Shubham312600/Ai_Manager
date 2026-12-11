@@ -36,7 +36,6 @@ import {
 } from './server/services/archiveEngine.ts';
 import {
   analyzeApkFile,
-  ensureSampleApkExists,
   listWorkspaceApks,
   repackageAndSignApk,
   traceLayoutElementToCode,
@@ -125,7 +124,6 @@ function handleApiError(res: express.Response, err: unknown, status = 400) {
 app.get('/api/overview', async (_req, res) => {
   try {
     await ensureWorkspaceInitialized();
-    await ensureSampleApkExists();
     const [stats, storage, runtimes] = await Promise.all([
       getWorkspaceOverviewStats(),
       analyzeStorage(),
@@ -684,7 +682,6 @@ app.use((err: unknown, req: express.Request, res: express.Response, next: expres
 // ============================================================================
 async function startServer() {
   await ensureWorkspaceInitialized();
-  await ensureSampleApkExists();
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

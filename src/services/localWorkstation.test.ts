@@ -1,0 +1,94 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { zipSync } from 'fflate';
+import { localWorkstation, resetLocalWorkstationForTests } from './localWorkstation';
+import { isAiStudioPreviewUrl } from './api';
+
+test('localWorkstation starts cleanly empty with zero dummy projects or APKs', () => {
+  resetLocalWorkstationForTests();
+  const overview = localWorkstation.getOverview();
+  assert.equal(overview.stats.projectCount, 0);
+  assert.equal(overview.stats.apkCount, 0);
+  assert.equal(overview.storage.fileCount, 0);
+  const root = localWorkstation.listFiles('');
+  assert.deepEqual(
+    root.entries.map((e) => e.name),
+    ['apks', 'archives', 'projects'],
+  );
+});
+
+test('localWorkstation supports file CRUD, recycle bin, checkpoints, archives, JS execution, and Live Preview', () => {
+  resetLocalWorkstationForTests();
+  localWorkstation.createEntry('projects', 'my-app', 'folder');
+  localWorkstation.createEntry('projects/my-app', 'index.html', 'file', '<link rel="stylesheet" href="./app.css"><script src="./app.js"></script>');
+  localWorkstation.createEntry('projects/my-app', 'app.css', 'file', 'body { color: cyan; }');
+  localWorkstation.createEntry('projects/my-app', 'app.js', 'file', 'console.log("hello", 2 + 2);');
+
+  // Preview inlines local CSS and JS
+  const html = localWorkstation.buildLocalPreviewHtml('projects/my-app/index.html');
+  assert.ok(html?.includes('body { color: cyan; }'));
+  assert.ok(html?.includes('console.log("hello", 2 + 2);'));
+
+  // Sandboxed JS execution
+  const exec = localWorkstation.executeFile('projects/my-app/app.js');
+  assert.equal(exec.result.exitCode, 0);
+  assert.equal(exec.result.stdout, 'hello 4');
+
+  // Terminal commands
+  const lsOut = localWorkstation.runTerminal('ls', 'projects/my-app');
+  assert.equal(lsOut.result.exitCode, 0);
+  assert.ok(lsOut.result.stdout.includes('index.html'));
+  assert.throws(() => localWorkstation.runTerminal('ls; rm -rf /'), /Shell metacharacters/);
+
+  // Checkpoint + rollback
+  const { checkpoint } = localWorkstation.createCheckpoint('projects/my-app', 'v1');
+  localWorkstation.writeFile('projects/my-app/app.js', 'console.log("changed");');
+  assert.equal(localWorkstation.readFile('projects/my-app/app.js').content, 'console.log("changed");');
+  localWorkstation.rollbackCheckpoint(checkpoint.id);
+  assert.equal(localWorkstation.readFile('projects/my-app/app.js').content, 'console.log("hello", 2 + 2);');
+
+  // Archive create + inspect + extract
+  const archive = localWorkstation.createArchive(['projects/my-app'], 'archives/backup.zip');
+  assert.equal(archive.fileCount, 3);
+  const inspected = localWorkstation.inspectArchive('archives/backup.zip');
+  assert.equal(inspected.entryCount, 3);
+  const extracted = localWorkstation.extractArchive('archives/backup.zip', 'projects/restored');
+  assert.equal(extracted.extractedFiles, 3);
+
+  // Delete to recycle bin + restore
+  const del = localWorkstation.deleteEntry('projects/restored', false);
+  assert.equal(del.deleted, true);
+  assert.ok(del.recycleEntry?.id);
+  localWorkstation.restoreRecycleBin(del.recycleEntry!.id);
+  assert.ok(localWorkstation.listFiles('projects').entries.some((e) => e.name === 'restored'));
+});
+
+test('localWorkstation inspects and repackages a user-uploaded APK locally', () => {
+  resetLocalWorkstationForTests();
+  const encoder = new TextEncoder();
+  const apkBytes = zipSync({
+    'AndroidManifest.xml': encoder.encode(
+      '<manifest package="com.user.realapp" android:versionCode="2" android:versionName="2.0"><uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35"/><application android:label="RealApp"><activity android:name="com.user.realapp.MainActivity" android:exported="true"/></application></manifest>',
+    ),
+    'res/layout/activity_main.xml': encoder.encode(
+      '<LinearLayout android:id="@+id/root"><Button android:id="@+id/btn_go" android:text="Go" android:onClick="onGo"/></LinearLayout>',
+    ),
+  });
+  const saved = localWorkstation.saveUploadedBytes('realapp.apk', apkBytes, 'apks');
+  const { report } = localWorkstation.analyzeApk(saved.path);
+  assert.equal(report.manifest.packageName, 'com.user.realapp');
+  assert.equal(report.layouts.length, 1);
+
+  const rebuilt = localWorkstation.repackageApk(report.id, [
+    { entryPath: 'assets/note.txt', content: 'rebuilt' },
+  ]);
+  assert.ok(rebuilt.outputPath.startsWith('apks/realapp_rebuilt_'));
+  assert.ok(rebuilt.size > 100);
+});
+
+test('isAiStudioPreviewUrl accurately identifies AI Studio auth-proxied preview URLs', () => {
+  assert.equal(isAiStudioPreviewUrl('https://ais-pre-rpf3v6jix4cgqknkyeid5k-528403783033.asia-east1.run.app'), true);
+  assert.equal(isAiStudioPreviewUrl('https://ais-dev-abc123-528403783033.asia-east1.run.app'), true);
+  assert.equal(isAiStudioPreviewUrl('https://my-public-service-12345.a.run.app'), false);
+  assert.equal(isAiStudioPreviewUrl(''), false);
+});

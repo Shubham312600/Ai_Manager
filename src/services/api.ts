@@ -15,8 +15,26 @@ import type {
   StorageBreakdown,
   TapToCodeTrace,
 } from '../types/workstation';
+import { localWorkstation } from './localWorkstation';
 
 const API_BASE_STORAGE_KEY = 'ai_manager_api_base_url_v1';
+
+let workstationMode: 'remote' | 'local' = 'remote';
+
+export function getWorkstationMode(): 'remote' | 'local' {
+  return workstationMode;
+}
+
+export function isAiStudioPreviewUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    return /^ais-(dev|pre)-.+\.run\.app$/i.test(host);
+  } catch {
+    return /ais-(dev|pre)-/i.test(trimmed);
+  }
+}
 
 export function getApiBaseUrl(): string {
   try {
@@ -32,7 +50,7 @@ export function getApiBaseUrl(): string {
 export function setApiBaseUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim().replace(/\/+$/, '');
   if (trimmed && !/^https?:\/\/[^/\s]+/i.test(trimmed)) {
-    throw new Error('Enter a valid http:// or https:// server URL, or leave blank for same-origin.');
+    throw new Error('Enter a valid http:// or https:// server URL, or leave blank for on-device / same-origin mode.');
   }
   try {
     if (trimmed) {
@@ -43,6 +61,7 @@ export function setApiBaseUrl(rawUrl: string): string {
   } catch {
     // Ignore storage errors
   }
+  workstationMode = 'remote';
   return trimmed;
 }
 
@@ -53,7 +72,7 @@ export function resolveApiUrl(url: string): string {
 }
 
 export class ApiBackendUnavailableError extends Error {
-  constructor(message = 'Backend server is not connected. Open Settings → Backend Server URL to connect your AI Manager server.') {
+  constructor(message = 'Backend server is not connected. Running in On-Device Standalone Mode.') {
     super(message);
     this.name = 'ApiBackendUnavailableError';
   }
@@ -120,38 +139,99 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   try {
     res = await fetch(resolveApiUrl(url), init);
   } catch (err) {
+    const base = getApiBaseUrl();
+    if (base && isAiStudioPreviewUrl(base)) {
+      throw new ApiBackendUnavailableError(
+        'AI Studio preview URLs (ais-pre-*.run.app / ais-dev-*.run.app) require a signed-in Google browser session and cannot be reached from an installed Android APK. Use On-Device Mode or a public Cloud Run deployment URL.',
+      );
+    }
     throw new ApiBackendUnavailableError(
       err instanceof Error && err.message
-        ? `Unable to reach backend server (${err.message}). Open Settings → Backend Server URL to connect.`
+        ? `Unable to reach backend server (${err.message}).`
         : undefined,
     );
   }
   return parseApiJsonResponse<T>(res);
 }
 
+async function withLocalFallback<T>(remoteCall: () => Promise<T>, localCall: () => T | Promise<T>): Promise<T> {
+  if (workstationMode === 'local') {
+    return await localCall();
+  }
+  try {
+    const result = await remoteCall();
+    workstationMode = 'remote';
+    return result;
+  } catch (err) {
+    if (isBackendUnavailableError(err)) {
+      workstationMode = 'local';
+      return await localCall();
+    }
+    throw err;
+  }
+}
+
+export async function testRemoteBackendConnection(rawUrl: string): Promise<{ ok: boolean; message: string }> {
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    workstationMode = 'remote';
+    return { ok: true, message: 'Cleared custom server URL. Using same-origin or On-Device Mode.' };
+  }
+  if (isAiStudioPreviewUrl(trimmed)) {
+    return {
+      ok: false,
+      message:
+        'AI Studio preview URLs (ais-pre / ais-dev) require Google browser cookies and cannot be called from an installed Android APK. Clear the URL to use On-Device Mode, or deploy to a public Cloud Run URL.',
+    };
+  }
+  try {
+    const res = await fetch(`${trimmed}/api/overview`);
+    const data = await parseApiJsonResponse(res);
+    if (!isValidOverviewPayload(data)) {
+      return { ok: false, message: 'Server responded, but did not return a valid AI Manager API payload.' };
+    }
+    workstationMode = 'remote';
+    return { ok: true, message: `Connected to ${trimmed}` };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Unable to reach remote server. Continuing in On-Device Mode.',
+    };
+  }
+}
+
 export const api = {
   getOverview: async () => {
-    const data = await apiJson<{
-      stats: {
-        projectCount: number;
-        projects: FileEntry[];
-        apkCount: number;
-        apks: { path: string; name: string; size: number; modifiedAt: string }[];
-        checkpointCount: number;
-        pendingPatches: number;
-        auditCount: number;
-        latestAudit: ProjectAuditReport | null;
-      };
-      storage: StorageBreakdown;
-      runtimes: DetectedRuntime[];
-      executionHistory: ExecutionResult[];
-      activeModel: string;
-      apiKeyConfigured: boolean;
-    }>('/api/overview');
-    if (!isValidOverviewPayload(data)) {
-      throw new ApiBackendUnavailableError();
+    try {
+      const data = await apiJson<{
+        stats: {
+          projectCount: number;
+          projects: FileEntry[];
+          apkCount: number;
+          apks: { path: string; name: string; size: number; modifiedAt: string }[];
+          checkpointCount: number;
+          pendingPatches: number;
+          auditCount: number;
+          latestAudit: ProjectAuditReport | null;
+        };
+        storage: StorageBreakdown;
+        runtimes: DetectedRuntime[];
+        executionHistory: ExecutionResult[];
+        activeModel: string;
+        apiKeyConfigured: boolean;
+      }>('/api/overview');
+      if (!isValidOverviewPayload(data)) {
+        throw new ApiBackendUnavailableError();
+      }
+      workstationMode = 'remote';
+      return data;
+    } catch (err) {
+      if (isBackendUnavailableError(err)) {
+        workstationMode = 'local';
+        return localWorkstation.getOverview();
+      }
+      throw err;
     }
-    return data;
   },
 
   listFiles: (path = '', opts: { hidden?: boolean; sortBy?: string; sortDir?: string; filter?: string } = {}) => {
@@ -162,200 +242,332 @@ export const api = {
       sortDir: opts.sortDir ?? 'asc',
     });
     if (opts.filter) qs.set('filter', opts.filter);
-    return apiJson<{ path: string; parentPath: string | null; entries: FileEntry[] }>(`/api/files/list?${qs}`);
+    return withLocalFallback(
+      () => apiJson<{ path: string; parentPath: string | null; entries: FileEntry[] }>(`/api/files/list?${qs}`),
+      () => localWorkstation.listFiles(path, opts),
+    );
   },
 
   readFile: (path: string) =>
-    apiJson<{ path: string; content: string; size: number; modifiedAt: string; lineEnding: 'LF' | 'CRLF'; isBinary: boolean }>(
-      `/api/files/read?path=${encodeURIComponent(path)}`,
+    withLocalFallback(
+      () =>
+        apiJson<{ path: string; content: string; size: number; modifiedAt: string; lineEnding: 'LF' | 'CRLF'; isBinary: boolean }>(
+          `/api/files/read?path=${encodeURIComponent(path)}`,
+        ),
+      () => localWorkstation.readFile(path),
     ),
 
   writeFile: (path: string, content: string) =>
-    apiJson<{ path: string; size: number; modifiedAt: string }>('/api/files/write', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path, content }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ path: string; size: number; modifiedAt: string }>('/api/files/write', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path, content }),
+        }),
+      () => localWorkstation.writeFile(path, content),
+    ),
 
   createEntry: (parentPath: string, name: string, type: 'file' | 'folder', content = '') =>
-    apiJson<{ path: string }>('/api/files/create', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ parentPath, name, type, content }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ path: string }>('/api/files/create', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ parentPath, name, type, content }),
+        }),
+      () => localWorkstation.createEntry(parentPath, name, type, content),
+    ),
 
   renameEntry: (path: string, newName: string) =>
-    apiJson<{ path: string }>('/api/files/rename', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path, newName }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ path: string }>('/api/files/rename', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path, newName }),
+        }),
+      () => localWorkstation.renameEntry(path, newName),
+    ),
 
   transferEntry: (sourcePath: string, destDir: string, mode: 'copy' | 'move') =>
-    apiJson<{ path: string }>('/api/files/transfer', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sourcePath, destDir, mode }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ path: string }>('/api/files/transfer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sourcePath, destDir, mode }),
+        }),
+      () => localWorkstation.transferEntry(sourcePath, destDir, mode),
+    ),
 
   deleteEntry: (path: string, permanent = false) =>
-    apiJson<{ deleted: boolean; recycleEntry?: RecycleBinEntry }>('/api/files/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path, permanent }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ deleted: boolean; recycleEntry?: RecycleBinEntry }>('/api/files/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path, permanent }),
+        }),
+      () => localWorkstation.deleteEntry(path, permanent),
+    ),
 
-  getFileProperties: (path: string) => apiJson<FileProperties>(`/api/files/properties?path=${encodeURIComponent(path)}`),
+  getFileProperties: (path: string) =>
+    withLocalFallback(
+      () => apiJson<FileProperties>(`/api/files/properties?path=${encodeURIComponent(path)}`),
+      () => localWorkstation.getFileProperties(path),
+    ),
 
   searchFiles: (q: string, path = '', content = true) =>
-    apiJson<{ matches: { path: string; name: string; isDirectory: boolean; matchLine?: number; snippet?: string }[] }>(
-      `/api/files/search?q=${encodeURIComponent(q)}&path=${encodeURIComponent(path)}&content=${content}`,
+    withLocalFallback(
+      () =>
+        apiJson<{ matches: { path: string; name: string; isDirectory: boolean; matchLine?: number; snippet?: string }[] }>(
+          `/api/files/search?q=${encodeURIComponent(q)}&path=${encodeURIComponent(path)}&content=${content}`,
+        ),
+      () => localWorkstation.searchFiles(q, path, content),
     ),
 
   readHex: (path: string, offset = 0, length = 512) =>
-    apiJson<{ path: string; totalSize: number; offset: number; length: number; bytes: number[] }>(
-      `/api/files/hex?path=${encodeURIComponent(path)}&offset=${offset}&length=${length}`,
+    withLocalFallback(
+      () =>
+        apiJson<{ path: string; totalSize: number; offset: number; length: number; bytes: number[] }>(
+          `/api/files/hex?path=${encodeURIComponent(path)}&offset=${offset}&length=${length}`,
+        ),
+      () => localWorkstation.readHex(path, offset, length),
     ),
 
   patchHex: (path: string, offset: number, bytes: number[]) =>
-    apiJson<{ path: string; totalSize: number }>('/api/files/hex/patch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path, offset, bytes }),
-    }),
-
-  compareFiles: (leftPath: string, rightPath: string) =>
-    apiJson<{ left: { path: string; content: string }; right: { path: string; content: string }; unifiedDiff: string }>(
-      '/api/files/compare',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ leftPath, rightPath }),
-      },
+    withLocalFallback(
+      () =>
+        apiJson<{ path: string; totalSize: number }>('/api/files/hex/patch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path, offset, bytes }),
+        }),
+      () => localWorkstation.patchHex(path, offset, bytes),
     ),
 
-  uploadFile: async (file: File, targetDir = 'projects') => {
-    const form = new FormData();
-    form.append('file', file);
-    form.append('targetDir', targetDir);
-    return apiJson<{ path: string; size: number }>('/api/files/upload', { method: 'POST', body: form });
-  },
+  compareFiles: (leftPath: string, rightPath: string) =>
+    withLocalFallback(
+      () =>
+        apiJson<{ left: { path: string; content: string }; right: { path: string; content: string }; unifiedDiff: string }>(
+          '/api/files/compare',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ leftPath, rightPath }),
+          },
+        ),
+      () => localWorkstation.compareFiles(leftPath, rightPath),
+    ),
 
-  listRecycleBin: () => apiJson<{ entries: RecycleBinEntry[] }>('/api/recycle-bin'),
+  uploadFile: async (file: File, targetDir = 'projects') =>
+    withLocalFallback(
+      () => {
+        const form = new FormData();
+        form.append('file', file);
+        form.append('targetDir', targetDir);
+        return apiJson<{ path: string; size: number }>('/api/files/upload', { method: 'POST', body: form });
+      },
+      () => localWorkstation.uploadFile(file, targetDir),
+    ),
+
+  listRecycleBin: () =>
+    withLocalFallback(
+      () => apiJson<{ entries: RecycleBinEntry[] }>('/api/recycle-bin'),
+      () => localWorkstation.listRecycleBin(),
+    ),
+
   restoreRecycleBin: (id: string) =>
-    apiJson<{ restoredPath: string }>('/api/recycle-bin/restore', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id }),
-    }),
-  purgeRecycleBin: (id?: string) =>
-    apiJson<{ ok: boolean }>('/api/recycle-bin/purge', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ restoredPath: string }>('/api/recycle-bin/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id }),
+        }),
+      () => localWorkstation.restoreRecycleBin(id),
+    ),
 
-  analyzeStorage: () => apiJson<StorageBreakdown>('/api/storage/analyze'),
+  purgeRecycleBin: (id?: string) =>
+    withLocalFallback(
+      () =>
+        apiJson<{ ok: boolean }>('/api/recycle-bin/purge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id }),
+        }),
+      () => localWorkstation.purgeRecycleBin(id),
+    ),
+
+  analyzeStorage: () =>
+    withLocalFallback(
+      () => apiJson<StorageBreakdown>('/api/storage/analyze'),
+      () => localWorkstation.analyzeStorage(),
+    ),
 
   // Checkpoints
-  listCheckpoints: () => apiJson<{ checkpoints: CheckpointRecord[] }>('/api/checkpoints'),
+  listCheckpoints: () =>
+    withLocalFallback(
+      () => apiJson<{ checkpoints: CheckpointRecord[] }>('/api/checkpoints'),
+      () => localWorkstation.listCheckpoints(),
+    ),
   createCheckpoint: (projectPath: string, label: string, description = '') =>
-    apiJson<{ checkpoint: CheckpointRecord }>('/api/checkpoints', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ projectPath, label, description }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ checkpoint: CheckpointRecord }>('/api/checkpoints', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ projectPath, label, description }),
+        }),
+      () => localWorkstation.createCheckpoint(projectPath, label, description),
+    ),
   rollbackCheckpoint: (checkpointId: string) =>
-    apiJson<{ checkpoint: CheckpointRecord }>('/api/checkpoints/rollback', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ checkpointId }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ checkpoint: CheckpointRecord }>('/api/checkpoints/rollback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ checkpointId }),
+        }),
+      () => localWorkstation.rollbackCheckpoint(checkpointId),
+    ),
 
   // Archives
   getArchiveFormats: () =>
-    apiJson<{
-      formats: { format: string; extensions: string[]; inspect: boolean; extract: boolean; create: boolean; edit: boolean; note: string }[];
-    }>('/api/archives/formats'),
-  inspectArchive: (path: string) => apiJson<ArchiveInspection>(`/api/archives/inspect?path=${encodeURIComponent(path)}`),
+    withLocalFallback(
+      () =>
+        apiJson<{
+          formats: { format: string; extensions: string[]; inspect: boolean; extract: boolean; create: boolean; edit: boolean; note: string }[];
+        }>('/api/archives/formats'),
+      () => localWorkstation.getArchiveFormats(),
+    ),
+  inspectArchive: (path: string) =>
+    withLocalFallback(
+      () => apiJson<ArchiveInspection>(`/api/archives/inspect?path=${encodeURIComponent(path)}`),
+      () => localWorkstation.inspectArchive(path),
+    ),
   extractArchive: (archivePath: string, destDir: string) =>
-    apiJson<{ destination: string; extractedFiles: number; skippedUnsafe: number }>('/api/archives/extract', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ archivePath, destDir }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ destination: string; extractedFiles: number; skippedUnsafe: number }>('/api/archives/extract', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ archivePath, destDir }),
+        }),
+      () => localWorkstation.extractArchive(archivePath, destDir),
+    ),
   createArchive: (sourcePaths: string[], outputPath: string, level: 0 | 1 | 6 | 9 = 6) =>
-    apiJson<{ archivePath: string; fileCount: number; size: number }>('/api/archives/create', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sourcePaths, outputPath, level }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ archivePath: string; fileCount: number; size: number }>('/api/archives/create', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sourcePaths, outputPath, level }),
+        }),
+      () => localWorkstation.createArchive(sourcePaths, outputPath, level),
+    ),
 
   // APK Workshop & Tap-to-Code
-  listApks: () => apiJson<{ apks: { path: string; name: string; size: number; modifiedAt: string }[] }>('/api/apk/list'),
-  uploadApk: async (file: File) => {
-    const form = new FormData();
-    form.append('apk', file);
-    return apiJson<{ path: string; report: ApkAnalysisReport }>('/api/apk/upload', { method: 'POST', body: form });
-  },
+  listApks: () =>
+    withLocalFallback(
+      () => apiJson<{ apks: { path: string; name: string; size: number; modifiedAt: string }[] }>('/api/apk/list'),
+      () => localWorkstation.listApks(),
+    ),
+  uploadApk: async (file: File) =>
+    withLocalFallback(
+      () => {
+        const form = new FormData();
+        form.append('apk', file);
+        return apiJson<{ path: string; report: ApkAnalysisReport }>('/api/apk/upload', { method: 'POST', body: form });
+      },
+      () => localWorkstation.uploadApk(file),
+    ),
   analyzeApk: (apkPath: string) =>
-    apiJson<{ report: ApkAnalysisReport }>('/api/apk/analyze', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ apkPath }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ report: ApkAnalysisReport }>('/api/apk/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apkPath }),
+        }),
+      () => localWorkstation.analyzeApk(apkPath),
+    ),
   traceApkElement: (apkId: string, layoutFile: string, nodeId: string) =>
-    apiJson<{ trace: TapToCodeTrace }>('/api/apk/trace', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ apkId, layoutFile, nodeId }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ trace: TapToCodeTrace }>('/api/apk/trace', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apkId, layoutFile, nodeId }),
+        }),
+      () => localWorkstation.traceApkElement(apkId, layoutFile, nodeId),
+    ),
   repackageApk: (
     apkId: string,
     modifications: { entryPath: string; content: string; encoding?: 'utf8' | 'axml' }[],
     signerAlias = 'aimanager-dev-key',
     resourceOverrides?: Record<string, string>,
   ) =>
-    apiJson<{
-      outputPath: string;
-      sha256: string;
-      size: number;
-      signedWith: string;
-      originalPreserved: string;
-      compiledEntries: string[];
-      warnings: string[];
-    }>('/api/apk/repackage', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ apkId, modifications, signerAlias, resourceOverrides }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{
+          outputPath: string;
+          sha256: string;
+          size: number;
+          signedWith: string;
+          originalPreserved: string;
+          compiledEntries: string[];
+          warnings: string[];
+        }>('/api/apk/repackage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apkId, modifications, signerAlias, resourceOverrides }),
+        }),
+      () => localWorkstation.repackageApk(apkId, modifications, signerAlias),
+    ),
 
   // Execution & Build Center
   getRuntimes: (refresh = false) =>
-    apiJson<{ runtimes: DetectedRuntime[]; history: ExecutionResult[] }>(`/api/runtimes?refresh=${refresh}`),
+    withLocalFallback(
+      () => apiJson<{ runtimes: DetectedRuntime[]; history: ExecutionResult[] }>(`/api/runtimes?refresh=${refresh}`),
+      () => localWorkstation.getRuntimes(),
+    ),
   executeFile: (filePath: string) =>
-    apiJson<{ result: ExecutionResult }>('/api/execute/file', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ filePath }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ result: ExecutionResult }>('/api/execute/file', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filePath }),
+        }),
+      () => localWorkstation.executeFile(filePath),
+    ),
   runTerminal: (command: string, cwd = '') =>
-    apiJson<{ result: ExecutionResult }>('/api/terminal/run', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ command, cwd }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ result: ExecutionResult }>('/api/terminal/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command, cwd }),
+        }),
+      () => localWorkstation.runTerminal(command, cwd),
+    ),
   inspectBuild: (path: string) =>
-    apiJson<{
-      projectPath: string;
-      detectedStack: string[];
-      runnableFiles: string[];
-      canPreviewWeb: boolean;
-      entryHtml: string | null;
-      availableRuntimes: DetectedRuntime[];
-    }>(`/api/build/inspect?path=${encodeURIComponent(path)}`),
+    withLocalFallback(
+      () =>
+        apiJson<{
+          projectPath: string;
+          detectedStack: string[];
+          runnableFiles: string[];
+          canPreviewWeb: boolean;
+          entryHtml: string | null;
+          availableRuntimes: DetectedRuntime[];
+        }>(`/api/build/inspect?path=${encodeURIComponent(path)}`),
+      () => localWorkstation.inspectBuild(path),
+    ),
 
-  // Gemini AI Agent, Audits & Patches
+  // Gemini AI Agent, Audits & Patches (AI inference stays strictly server-side)
   checkGeminiStatus: (model?: string) =>
     apiJson<GeminiModelStatus>(model ? `/api/gemini/status?model=${encodeURIComponent(model)}` : '/api/gemini/status'),
   setGeminiModel: (model: string) =>
@@ -381,8 +593,12 @@ export const api = {
       body: JSON.stringify({ prompt, history, activeContext }),
     }),
   getProjectIndex: (projectPath = 'projects', refresh = false) =>
-    apiJson<{ index: ProjectIndexMap }>(
-      `/api/gemini/project-index?path=${encodeURIComponent(projectPath)}&refresh=${refresh}`,
+    withLocalFallback(
+      () =>
+        apiJson<{ index: ProjectIndexMap }>(
+          `/api/gemini/project-index?path=${encodeURIComponent(projectPath)}&refresh=${refresh}`,
+        ),
+      () => localWorkstation.getProjectIndex(projectPath),
     ),
   runAutoRepair: (filePath: string, errorContext?: string) =>
     apiJson<{
@@ -403,8 +619,16 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ targetPath }),
     }),
-  listAudits: () => apiJson<{ audits: ProjectAuditReport[] }>('/api/gemini/audits'),
-  listPatches: () => apiJson<{ patches: StagedPatch[] }>('/api/patches'),
+  listAudits: () =>
+    withLocalFallback(
+      () => apiJson<{ audits: ProjectAuditReport[] }>('/api/gemini/audits'),
+      () => ({ audits: [] as ProjectAuditReport[] }),
+    ),
+  listPatches: () =>
+    withLocalFallback(
+      () => apiJson<{ patches: StagedPatch[] }>('/api/patches'),
+      () => localWorkstation.listPatches(),
+    ),
   stagePatch: (payload: {
     filePath: string;
     modifiedContent: string;
@@ -412,17 +636,25 @@ export const api = {
     explanation: string;
     source?: 'gemini-agent' | 'apk-studio' | 'manual';
   }) =>
-    apiJson<{ patch: StagedPatch }>('/api/patches/stage', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ patch: StagedPatch }>('/api/patches/stage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+      () => localWorkstation.stagePatch(payload),
+    ),
   resolvePatch: (id: string, action: 'apply' | 'reject' | 'revert', force = false) =>
-    apiJson<{ patch: StagedPatch; checkpointId?: string }>(`/api/patches/${encodeURIComponent(id)}/${action}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ force }),
-    }),
+    withLocalFallback(
+      () =>
+        apiJson<{ patch: StagedPatch; checkpointId?: string }>(`/api/patches/${encodeURIComponent(id)}/${action}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force }),
+        }),
+      () => localWorkstation.resolvePatch(id, action, force),
+    ),
 };
 
 export function formatBytes(bytes: number): string {

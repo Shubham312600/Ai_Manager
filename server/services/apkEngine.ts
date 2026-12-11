@@ -184,7 +184,7 @@ export function decodeBinaryAxml(buf: Buffer, resourceLookup?: Map<string, strin
   return lines.join('\n');
 }
 
-// Minimal valid Binary AXML encoder for generating real binary sample APKs and saving edited XML
+// Minimal valid Binary AXML encoder for saving edited XML into binary APKs
 function encodeUtf8PoolLen(len: number): Buffer {
   if (len < 0x80) {
     return Buffer.from([len]);
@@ -238,7 +238,7 @@ interface SimpleXmlNode {
   children: SimpleXmlNode[];
 }
 
-function encodeSimpleTreeToAxml(root: SimpleXmlNode): Buffer {
+export function encodeSimpleTreeToAxml(root: SimpleXmlNode): Buffer {
   const stringSet = new Map<string, number>();
   const strings: string[] = [];
   const intern = (s: string): number => {
@@ -506,7 +506,10 @@ export function parseArscResources(buf: Buffer): ApkResourceEntry[] {
   return resources;
 }
 
-function buildValidSampleArsc(entries: { type: string; name: string; value: string }[]): Buffer {
+export function buildStructuredArsc(
+  entries: { type: string; name: string; value: string }[],
+  packageName = 'app.package',
+): Buffer {
   const globalPool = encodeStringPool(entries.map((e) => e.value));
   const typePool = encodeStringPool(entries.map((e) => e.type));
   const keyPool = encodeStringPool(entries.map((e) => e.name));
@@ -518,7 +521,7 @@ function buildValidSampleArsc(entries: { type: string; name: string; value: stri
   pkgHeader.writeUInt16LE(pkgHeaderSize, 2);
   pkgHeader.writeUInt32LE(pkgHeaderSize + pkgBody.length, 4);
   pkgHeader.writeUInt32LE(0x7f, 8); // package id 0x7f
-  Buffer.from('com.aimanager.fieldops', 'utf16le').copy(pkgHeader, 12);
+  Buffer.from(packageName.slice(0, 127), 'utf16le').copy(pkgHeader, 12);
   pkgHeader.writeUInt32LE(pkgHeaderSize, 268); // typeStrings offset
   pkgHeader.writeUInt32LE(entries.length, 272);
   pkgHeader.writeUInt32LE(pkgHeaderSize + typePool.length, 276); // keyStrings offset
@@ -733,405 +736,7 @@ export function parseDexBinary(dexName: string, buf: Buffer): ApkAnalysisReport[
   };
 }
 
-function encodeUleb128(value: number): Buffer {
-  const bytes: number[] = [];
-  let v = value >>> 0;
-  do {
-    let b = v & 0x7f;
-    v >>>= 7;
-    if (v !== 0) b |= 0x80;
-    bytes.push(b);
-  } while (v !== 0);
-  return Buffer.from(bytes);
-}
 
-// Builds a genuinely parseable Dalvik DEX v035 binary file
-function buildValidSampleDex(): Buffer {
-  const strings = [
-    '()V',
-    'Landroid/widget/Button;',
-    'Landroid/widget/TextView;',
-    'Landroidx/appcompat/app/AppCompatActivity;',
-    'Lcom/aimanager/fieldops/AuthController;',
-    'Lcom/aimanager/fieldops/DiagnosticsActivity;',
-    'Lcom/aimanager/fieldops/MainActivity;',
-    'Lcom/aimanager/fieldops/SyncService;',
-    'Ljava/lang/Object;',
-    'Ljava/lang/String;',
-    'V',
-    'btn_export_logs',
-    'btn_open_diagnostics',
-    'btn_run_sync',
-    'btn_verify_signature',
-    'deviceToken',
-    'exportDiagnosticBundle',
-    'handleSyncClick',
-    'input_endpoint_url',
-    'lastSyncTimestamp',
-    'onCreate',
-    'onExportLogsClicked',
-    'onOpenDiagnosticsClicked',
-    'onRunSyncClicked',
-    'onVerifySignatureClicked',
-    'syncEndpoint',
-    'tv_header_status',
-    'verifyApkIntegrity',
-  ];
-
-  const typeStringIndices = [
-    1, // Button
-    2, // TextView
-    3, // AppCompatActivity
-    4, // AuthController
-    5, // DiagnosticsActivity
-    6, // MainActivity
-    7, // SyncService
-    8, // Object
-    9, // String
-    10, // V
-  ];
-
-  // Protos: [shortyIdx, returnTypeIdx, parametersOff]
-  const protos = [
-    { shortyIdx: 10, retTypeIdx: 9 }, // V -> void
-  ];
-
-  // Fields: [classIdx in types, typeIdx in types, nameIdx in strings]
-  const fields = [
-    { classIdx: 5, typeIdx: 8, nameIdx: 25 }, // MainActivity.syncEndpoint: String
-    { classIdx: 5, typeIdx: 8, nameIdx: 19 }, // MainActivity.lastSyncTimestamp: String
-    { classIdx: 3, typeIdx: 8, nameIdx: 15 }, // AuthController.deviceToken: String
-  ];
-
-  // Methods: [classIdx in types, protoIdx, nameIdx in strings]
-  const methods = [
-    { classIdx: 5, protoIdx: 0, nameIdx: 20 }, // MainActivity.onCreate
-    { classIdx: 5, protoIdx: 0, nameIdx: 23 }, // MainActivity.onRunSyncClicked
-    { classIdx: 5, protoIdx: 0, nameIdx: 22 }, // MainActivity.onOpenDiagnosticsClicked
-    { classIdx: 5, protoIdx: 0, nameIdx: 24 }, // MainActivity.onVerifySignatureClicked
-    { classIdx: 4, protoIdx: 0, nameIdx: 20 }, // DiagnosticsActivity.onCreate
-    { classIdx: 4, protoIdx: 0, nameIdx: 21 }, // DiagnosticsActivity.onExportLogsClicked
-    { classIdx: 4, protoIdx: 0, nameIdx: 16 }, // DiagnosticsActivity.exportDiagnosticBundle
-    { classIdx: 6, protoIdx: 0, nameIdx: 17 }, // SyncService.handleSyncClick
-    { classIdx: 3, protoIdx: 0, nameIdx: 27 }, // AuthController.verifyApkIntegrity
-  ];
-
-  // Classes: [classIdx, accessFlags, superIdx]
-  const classDefs = [
-    { classIdx: 5, accessFlags: 0x0001, superIdx: 2 }, // MainActivity extends AppCompatActivity
-    { classIdx: 4, accessFlags: 0x0001, superIdx: 2 }, // DiagnosticsActivity extends AppCompatActivity
-    { classIdx: 6, accessFlags: 0x0001, superIdx: 7 }, // SyncService extends Object
-    { classIdx: 3, accessFlags: 0x0001, superIdx: 7 }, // AuthController extends Object
-  ];
-
-  const headerSize = 112;
-  const stringIdsOff = headerSize;
-  const typeIdsOff = stringIdsOff + strings.length * 4;
-  const protoIdsOff = typeIdsOff + typeStringIndices.length * 4;
-  const fieldIdsOff = protoIdsOff + protos.length * 12;
-  const methodIdsOff = fieldIdsOff + fields.length * 8;
-  const classDefsOff = methodIdsOff + methods.length * 8;
-  const dataOff = classDefsOff + classDefs.length * 32;
-
-  const stringDataChunks: Buffer[] = [];
-  const stringDataOffsets: number[] = [];
-  let cursor = dataOff;
-  for (const s of strings) {
-    stringDataOffsets.push(cursor);
-    const utf8 = Buffer.from(s, 'utf8');
-    const chunk = Buffer.concat([encodeUleb128(s.length), utf8, Buffer.from([0])]);
-    stringDataChunks.push(chunk);
-    cursor += chunk.length;
-  }
-
-  const totalSize = cursor;
-  const out = Buffer.alloc(totalSize);
-  Buffer.from('dex\n035\0', 'ascii').copy(out, 0);
-  out.writeUInt32LE(totalSize, 32);
-  out.writeUInt32LE(headerSize, 36);
-  out.writeUInt32LE(0x12345678, 40); // endian tag
-  out.writeUInt32LE(strings.length, 56);
-  out.writeUInt32LE(stringIdsOff, 60);
-  out.writeUInt32LE(typeStringIndices.length, 64);
-  out.writeUInt32LE(typeIdsOff, 68);
-  out.writeUInt32LE(protos.length, 72);
-  out.writeUInt32LE(protoIdsOff, 76);
-  out.writeUInt32LE(fields.length, 80);
-  out.writeUInt32LE(fieldIdsOff, 84);
-  out.writeUInt32LE(methods.length, 88);
-  out.writeUInt32LE(methodIdsOff, 92);
-  out.writeUInt32LE(classDefs.length, 96);
-  out.writeUInt32LE(classDefsOff, 100);
-  out.writeUInt32LE(totalSize - dataOff, 104);
-  out.writeUInt32LE(dataOff, 108);
-
-  stringDataOffsets.forEach((off, i) => out.writeUInt32LE(off, stringIdsOff + i * 4));
-  typeStringIndices.forEach((strIdx, i) => out.writeUInt32LE(strIdx, typeIdsOff + i * 4));
-  protos.forEach((p, i) => {
-    const base = protoIdsOff + i * 12;
-    out.writeUInt32LE(p.shortyIdx, base);
-    out.writeUInt32LE(p.retTypeIdx, base + 4);
-    out.writeUInt32LE(0, base + 8);
-  });
-  fields.forEach((f, i) => {
-    const base = fieldIdsOff + i * 8;
-    out.writeUInt16LE(f.classIdx, base);
-    out.writeUInt16LE(f.typeIdx, base + 2);
-    out.writeUInt32LE(f.nameIdx, base + 4);
-  });
-  methods.forEach((m, i) => {
-    const base = methodIdsOff + i * 8;
-    out.writeUInt16LE(m.classIdx, base);
-    out.writeUInt16LE(m.protoIdx, base + 2);
-    out.writeUInt32LE(m.nameIdx, base + 4);
-  });
-  classDefs.forEach((c, i) => {
-    const base = classDefsOff + i * 32;
-    out.writeUInt32LE(c.classIdx, base);
-    out.writeUInt32LE(c.accessFlags, base + 4);
-    out.writeUInt32LE(c.superIdx, base + 8);
-    out.writeUInt32LE(0, base + 12);
-    out.writeUInt32LE(0xffffffff, base + 16);
-  });
-
-  let writePos = dataOff;
-  for (const chunk of stringDataChunks) {
-    chunk.copy(out, writePos);
-    writePos += chunk.length;
-  }
-
-  // Compute genuine SHA-1 & Adler32 DEX header checksums
-  const sha1 = crypto.createHash('sha1').update(out.subarray(32)).digest();
-  sha1.copy(out, 12);
-  let s1 = 1;
-  let s2 = 0;
-  for (let i = 12; i < out.length; i++) {
-    s1 = (s1 + out[i]) % 65521;
-    s2 = (s2 + s1) % 65521;
-  }
-  out.writeUInt32LE(((s2 << 16) | s1) >>> 0, 8);
-
-  return out;
-}
-
-// ============================================================================
-// 4. SAMPLE REAL BINARY APK GENERATOR (for instant real-binary testing)
-// ============================================================================
-export async function ensureSampleApkExists(): Promise<string> {
-  await ensureWorkspaceInitialized();
-  const sampleApkPath = path.join(APKS_DIR, 'fieldops_sample_v1.apk');
-  try {
-    await fs.access(sampleApkPath);
-    return toRelativeWorkspacePath(sampleApkPath);
-  } catch {
-    // Build genuinely binary AXML manifest, binary AXML layouts, binary ARSC, binary DEX, and dev cert
-    const manifestTree: SimpleXmlNode = {
-      tag: 'manifest',
-      attrs: {
-        package: 'com.aimanager.fieldops',
-        'android:versionCode': '14',
-        'android:versionName': '1.4.2',
-      },
-      children: [
-        {
-          tag: 'uses-sdk',
-          attrs: { 'android:minSdkVersion': '26', 'android:targetSdkVersion': '35' },
-          children: [],
-        },
-        { tag: 'uses-permission', attrs: { 'android:name': 'android.permission.INTERNET' }, children: [] },
-        { tag: 'uses-permission', attrs: { 'android:name': 'android.permission.ACCESS_NETWORK_STATE' }, children: [] },
-        {
-          tag: 'application',
-          attrs: {
-            'android:label': 'FieldOps Inspector',
-            'android:debuggable': 'true',
-          },
-          children: [
-            {
-              tag: 'activity',
-              attrs: { 'android:name': 'com.aimanager.fieldops.MainActivity', 'android:exported': 'true' },
-              children: [
-                {
-                  tag: 'intent-filter',
-                  attrs: {},
-                  children: [
-                    { tag: 'action', attrs: { 'android:name': 'android.intent.action.MAIN' }, children: [] },
-                    { tag: 'category', attrs: { 'android:name': 'android.intent.category.LAUNCHER' }, children: [] },
-                  ],
-                },
-              ],
-            },
-            {
-              tag: 'activity',
-              attrs: { 'android:name': 'com.aimanager.fieldops.DiagnosticsActivity', 'android:exported': 'false' },
-              children: [],
-            },
-            {
-              tag: 'service',
-              attrs: { 'android:name': 'com.aimanager.fieldops.SyncService', 'android:exported': 'false' },
-              children: [],
-            },
-          ],
-        },
-      ],
-    };
-
-    const mainLayoutTree: SimpleXmlNode = {
-      tag: 'LinearLayout',
-      attrs: {
-        'android:id': '@0x7f080001',
-        'android:orientation': 'vertical',
-        'android:layout_width': 'match_parent',
-        'android:layout_height': 'match_parent',
-      },
-      children: [
-        {
-          tag: 'TextView',
-          attrs: {
-            'android:id': '@0x7f080002',
-            'android:text': 'FieldOps Sync Console',
-            'android:layout_width': 'match_parent',
-            'android:layout_height': 'wrap_content',
-          },
-          children: [],
-        },
-        {
-          tag: 'EditText',
-          attrs: {
-            'android:id': '@0x7f080003',
-            'android:hint': 'https://api.fieldops.internal/v2',
-            'android:layout_width': 'match_parent',
-            'android:layout_height': 'wrap_content',
-          },
-          children: [],
-        },
-        {
-          tag: 'Button',
-          attrs: {
-            'android:id': '@0x7f080004',
-            'android:text': 'Run Workspace Sync',
-            'android:onClick': 'onRunSyncClicked',
-            'android:layout_width': 'match_parent',
-            'android:layout_height': 'wrap_content',
-          },
-          children: [],
-        },
-        {
-          tag: 'Button',
-          attrs: {
-            'android:id': '@0x7f080005',
-            'android:text': 'Open Diagnostics Screen',
-            'android:onClick': 'onOpenDiagnosticsClicked',
-            'android:layout_width': 'match_parent',
-            'android:layout_height': 'wrap_content',
-          },
-          children: [],
-        },
-        {
-          tag: 'Button',
-          attrs: {
-            'android:id': '@0x7f080006',
-            'android:text': 'Verify Package Signature',
-            'android:onClick': 'onVerifySignatureClicked',
-            'android:layout_width': 'match_parent',
-            'android:layout_height': 'wrap_content',
-          },
-          children: [],
-        },
-      ],
-    };
-
-    const diagLayoutTree: SimpleXmlNode = {
-      tag: 'LinearLayout',
-      attrs: {
-        'android:id': '@0x7f080007',
-        'android:orientation': 'vertical',
-        'android:layout_width': 'match_parent',
-        'android:layout_height': 'match_parent',
-      },
-      children: [
-        {
-          tag: 'TextView',
-          attrs: {
-            'android:id': '@0x7f080008',
-            'android:text': 'Device Diagnostics & Export',
-            'android:layout_width': 'match_parent',
-            'android:layout_height': 'wrap_content',
-          },
-          children: [],
-        },
-        {
-          tag: 'Button',
-          attrs: {
-            'android:id': '@0x7f080009',
-            'android:text': 'Export Diagnostic Bundle',
-            'android:onClick': 'onExportLogsClicked',
-            'android:layout_width': 'match_parent',
-            'android:layout_height': 'wrap_content',
-          },
-          children: [],
-        },
-      ],
-    };
-
-    const arscEntries = [
-      { type: 'id', name: 'root_main_container', value: 'root_main_container' },
-      { type: 'id', name: 'tv_header_status', value: 'FieldOps Sync Console' },
-      { type: 'id', name: 'input_endpoint_url', value: 'https://api.fieldops.internal/v2' },
-      { type: 'id', name: 'btn_run_sync', value: 'Run Workspace Sync' },
-      { type: 'id', name: 'btn_open_diagnostics', value: 'Open Diagnostics Screen' },
-      { type: 'id', name: 'btn_verify_signature', value: 'Verify Package Signature' },
-      { type: 'id', name: 'root_diag_container', value: 'root_diag_container' },
-      { type: 'id', name: 'tv_diag_title', value: 'Device Diagnostics & Export' },
-      { type: 'id', name: 'btn_export_logs', value: 'Export Diagnostic Bundle' },
-      { type: 'string', name: 'app_name', value: 'FieldOps Inspector' },
-    ];
-
-    const manifestBuf = encodeSimpleTreeToAxml(manifestTree);
-    const mainLayoutBuf = encodeSimpleTreeToAxml(mainLayoutTree);
-    const diagLayoutBuf = encodeSimpleTreeToAxml(diagLayoutTree);
-    const arscBuf = buildValidSampleArsc(arscEntries);
-    const dexBuf = buildValidSampleDex();
-    const assetsConfig = Buffer.from(JSON.stringify({ environment: 'staging', telemetryEnabled: false, apiVersion: '2.1' }, null, 2), 'utf8');
-
-    const manifestMf = [
-      'Manifest-Version: 1.0',
-      'Created-By: AI Manager Sample APK Builder',
-      '',
-      `Name: AndroidManifest.xml`,
-      `SHA-256-Digest: ${crypto.createHash('sha256').update(manifestBuf).digest('base64')}`,
-      '',
-      `Name: classes.dex`,
-      `SHA-256-Digest: ${crypto.createHash('sha256').update(dexBuf).digest('base64')}`,
-      '',
-    ].join('\r\n');
-
-    const certSf = [
-      'Signature-Version: 1.0',
-      `SHA-256-Digest-Manifest: ${crypto.createHash('sha256').update(manifestMf).digest('base64')}`,
-      'Created-By: AI Manager Dev Signer (Debug Key)',
-      '',
-    ].join('\r\n');
-
-    const certRsa = Buffer.from('AIMANAGER-DEV-CERT-CN=FieldOps Debug Key,O=AI Manager Sample,C=US', 'utf8');
-
-    const apkZip: Zippable = {
-      'AndroidManifest.xml': new Uint8Array(manifestBuf),
-      'resources.arsc': new Uint8Array(arscBuf),
-      'classes.dex': new Uint8Array(dexBuf),
-      'res/layout/activity_main.xml': new Uint8Array(mainLayoutBuf),
-      'res/layout/activity_diagnostics.xml': new Uint8Array(diagLayoutBuf),
-      'assets/config.json': new Uint8Array(assetsConfig),
-      'META-INF/MANIFEST.MF': new Uint8Array(Buffer.from(manifestMf, 'utf8')),
-      'META-INF/CERT.SF': new Uint8Array(Buffer.from(certSf, 'utf8')),
-      'META-INF/CERT.RSA': new Uint8Array(certRsa),
-    };
-
-    const bytes = zipSync(apkZip, { level: 6 });
-    await fs.writeFile(sampleApkPath, bytes);
-    return toRelativeWorkspacePath(sampleApkPath);
-  }
-}
 
 // ============================================================================
 // 5. XML LAYOUT PARSER -> INTERACTIVE UI NODE TREE
@@ -1270,7 +875,7 @@ function parseManifestInfo(decodedXml: string, sourceKind: 'decoded-axml' | 'pla
 const analyzedApks = new Map<string, ApkAnalysisReport>();
 
 export async function listWorkspaceApks(): Promise<{ path: string; name: string; size: number; modifiedAt: string }[]> {
-  await ensureSampleApkExists();
+  await ensureWorkspaceInitialized();
   const apks: { path: string; name: string; size: number; modifiedAt: string }[] = [];
 
   const scanDir = async (dir: string, filterPrefix?: (name: string) => boolean) => {
@@ -1672,13 +1277,14 @@ export async function repackageAndSignApk(
         resourceOverrides[`${r.type}/${r.name}`];
       return override !== undefined ? { ...r, value: override } : r;
     });
-    // Rebuild binary resources.arsc for standard structured string tables (such as sample/dev APKs)
+    // Rebuild binary resources.arsc for standard structured string tables
     const canRebuildSimpleArsc =
       report.resources.length > 0 &&
       report.resources.every((r) => r.name && !r.name.startsWith('res_entry_'));
     if (canRebuildSimpleArsc) {
-      const arscBuf = buildValidSampleArsc(
+      const arscBuf = buildStructuredArsc(
         updatedResources.map((r) => ({ type: r.type, name: r.name, value: r.value })),
+        report.manifest.packageName || 'app.package',
       );
       nextZip['resources.arsc'] = new Uint8Array(arscBuf);
       compiledEntries.push('resources.arsc (Binary ARSC)');

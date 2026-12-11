@@ -489,7 +489,7 @@ const AGENT_TOOLS: FunctionDeclaration[] = [
       properties: {
         projectPath: {
           type: Type.STRING,
-          description: 'Workspace-relative project directory, e.g. "projects/pulse-web-app" or "projects".',
+          description: 'Workspace-relative project directory inside "projects/".',
         },
         forceRefresh: {
           type: Type.BOOLEAN,
@@ -505,7 +505,7 @@ const AGENT_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
-        path: { type: Type.STRING, description: 'Workspace-relative folder path, e.g. "projects/pulse-web-app" or "" for root.' },
+        path: { type: Type.STRING, description: 'Workspace-relative folder path, or "" for root.' },
       },
       required: ['path'],
     },
@@ -600,8 +600,8 @@ const AGENT_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
-        command: { type: Type.STRING, description: 'Command to run, e.g. "node --check app.js" or "python3 -m py_compile analyze.py".' },
-        cwd: { type: Type.STRING, description: 'Workspace-relative working directory, e.g. "projects/script-lab".' },
+        command: { type: Type.STRING, description: 'Allowlisted non-interactive command to execute.' },
+        cwd: { type: Type.STRING, description: 'Workspace-relative working directory.' },
       },
       required: ['command'],
     },
@@ -633,7 +633,7 @@ const AGENT_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {
-        apkPath: { type: Type.STRING, description: 'Workspace-relative path to the APK, e.g. "apks/fieldops_sample_v1.apk".' },
+        apkPath: { type: Type.STRING, description: 'Workspace-relative path to an imported APK in "apks/".' },
       },
       required: ['apkPath'],
     },
@@ -743,7 +743,7 @@ async function executeAgentTool(
       summary = `Terminal "${execRes.command}" (exit ${execRes.exitCode ?? 'err'}, ${execRes.durationMs}ms)`;
     } else if (toolName === 'inspect_build_capabilities') {
       const [info, runtimes] = await Promise.all([
-        inspectProjectBuildCapabilities(String(args.projectPath ?? 'projects/pulse-web-app')),
+        inspectProjectBuildCapabilities(String(args.projectPath ?? 'projects')),
         detectHostRuntimes(),
       ]);
       result = { ...info, hostRuntimes: runtimes };
