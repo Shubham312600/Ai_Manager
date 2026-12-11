@@ -4,6 +4,7 @@ import {
   Bug,
   Check,
   CheckCircle2,
+  Cpu,
   FolderTree,
   GitPullRequestDraft,
   RefreshCw,
@@ -16,7 +17,9 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AgentClientAction,
   AgentMessage,
+  DestinationId,
   GeminiModelStatus,
   ProjectAuditReport,
   ProjectIndexMap,
@@ -39,8 +42,11 @@ interface AiAgentViewProps {
   activeProject: string;
   activeApk?: string | null;
   availableApks?: string[];
+  currentDestination?: DestinationId;
+  themePreference?: 'dark' | 'light' | 'system';
   backendOffline?: boolean;
   onOpenSettings?: () => void;
+  onExecuteClientActions?: (actions: AgentClientAction[]) => void;
   onPatchApplied: () => void;
   onAuditCompleted: (report: ProjectAuditReport) => void;
   onModelChanged?: (model: string) => void;
@@ -61,10 +67,22 @@ const AGENT_TOOL_LIST = [
   'inspect_build_capabilities · Real host toolchain probe',
   'list_apks · List disk, local & cloud-synced APKs',
   'inspect_apk · Decode AXML manifest, ARSC, layouts & DEX',
+  'list_apk_entries · List all internal files/assets/libs in APK',
   'read_apk_entry · Read internal APK XML, assets, JSON & hex',
   'inspect_apk_dex_class · Reconstruct DEX Smali & pseudo-Java',
   'search_apk · Search DEX classes, strings, ARSC & XML in APK',
   'trace_apk_element · Tap-to-Code UI handler evidence',
+  'get_app_state · Inspect current screen, theme & open artifacts',
+  'control_app_navigate · Navigate app UI to any module',
+  'open_apk_in_studio · Open any APK in Workshop or Explorer',
+  'open_file_in_studio · Open any file in Code Studio',
+  'set_app_theme · Switch app theme (dark/light/system)',
+  'recall_tool_history · Recall past tool calls & inspected APKs',
+  'list_my_github_repos · List connected GitHub account repositories',
+  'search_public_github_repos · Search any public GitHub repo by name',
+  'inspect_github_repo · Inspect files, branch & README of any GitHub repo',
+  'read_github_file · Read code directly from any GitHub repo',
+  'import_github_repo · Import a GitHub repo into workspace/projects',
 ];
 
 export const AiAgentView: React.FC<AiAgentViewProps> = ({
@@ -75,14 +93,21 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
   activeProject,
   activeApk = null,
   availableApks = [],
+  currentDestination = 'ai',
+  themePreference = 'dark',
   backendOffline = false,
   onOpenSettings,
+  onExecuteClientActions,
   onPatchApplied,
   onAuditCompleted,
   onModelChanged,
   onNotify,
 }) => {
   const [subTab, setSubTab] = useState<'agent' | 'changes' | 'audit'>('agent');
+  const [engineMode, setEngineMode] = useState<'local-apk' | 'gemini-server'>(() =>
+    backendOffline ? 'local-apk' : 'gemini-server',
+  );
+  const [selectedLocalApk, setSelectedLocalApk] = useState<string>('');
   const [modelStatus, setModelStatus] = useState<GeminiModelStatus | null>(null);
   const [checkingModel, setCheckingModel] = useState(false);
 
@@ -90,6 +115,12 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (backendOffline) {
+      setEngineMode('local-apk');
+    }
+  }, [backendOffline]);
 
   useEffect(() => {
     const el = chatScrollRef.current;
@@ -152,7 +183,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
   const [patches, setPatches] = useState<StagedPatch[]>([]);
   const [selectedPatchId, setSelectedPatchId] = useState<string | null>(null);
 
-  const resolvedActiveApk = activeApk || availableApks[0] || null;
+  const resolvedActiveApk = selectedLocalApk || activeApk || availableApks[0] || null;
   const [auditTarget, setAuditTarget] = useState(activeProject || resolvedActiveApk || 'projects');
   const [auditing, setAuditing] = useState(false);
   const [audits, setAudits] = useState<ProjectAuditReport[]>([]);
@@ -197,7 +228,6 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
 
   const loadProjectIndex = useCallback(
     async (targetPath = activeProject || 'projects', refresh = false) => {
-      if (backendOffline) return;
       setLoadingIndex(true);
       try {
         const res = await api.getProjectIndex(targetPath, refresh);
@@ -208,7 +238,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
         setLoadingIndex(false);
       }
     },
-    [activeProject, backendOffline],
+    [activeProject],
   );
 
   const loadPatchesAndAudits = useCallback(async () => {
@@ -227,9 +257,9 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
 
   useEffect(() => {
     void loadPatchesAndAudits();
+    void loadProjectIndex(activeProject || 'projects', false);
     if (!backendOffline) {
       void checkModel(undefined, true);
-      void loadProjectIndex(activeProject || 'projects', false);
     }
   }, [backendOffline, activeProject, checkModel, loadPatchesAndAudits, loadProjectIndex]);
 
@@ -266,9 +296,85 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
     }
   };
 
+  const buildRecentToolHistory = useCallback(() => {
+    const out: {
+      toolName: string;
+      args: Record<string, unknown>;
+      summary: string;
+      status: 'ok' | 'error';
+      timestamp: string;
+    }[] = [];
+    for (const m of messages) {
+      if (!m.toolCalls || m.toolCalls.length === 0) continue;
+      for (const tc of m.toolCalls) {
+        out.push({
+          toolName: tc.toolName,
+          args: tc.args ?? {},
+          summary: tc.summary,
+          status: tc.status,
+          timestamp: m.timestamp,
+        });
+      }
+    }
+    return out.slice(-30);
+  }, [messages]);
+
+  const runLocalPrompt = async (promptText: string) => {
+    if (!promptText.trim() || sending) return;
+    const cleaned = promptText.trim();
+    const userMsg: AgentMessage = {
+      id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      role: 'user',
+      content: cleaned,
+      timestamp: new Date().toISOString(),
+    };
+    const recentToolHistory = buildRecentToolHistory();
+    appendPersistedMessage(userMsg);
+    setInput('');
+    setSending(true);
+    try {
+      const res = await api.runLocalApkReverseEngineer(cleaned, resolvedActiveApk, {
+        availableApks,
+        recentToolHistory,
+      });
+      const assistantMsg: AgentMessage = {
+        id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        role: 'assistant',
+        content: res.reply,
+        timestamp: new Date().toISOString(),
+        model: res.engineLabel,
+        toolCalls: res.toolCalls,
+        workflowStages: res.workflowStages,
+        clientActions: res.clientActions,
+      };
+      appendPersistedMessage(assistantMsg);
+      if (res.clientActions && res.clientActions.length > 0) {
+        onExecuteClientActions?.(res.clientActions);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'On-device APK analysis failed';
+      appendPersistedMessage({
+        id: `err_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        role: 'assistant',
+        content: '',
+        model: 'On-Device Reverse Engineer (Local)',
+        error: msg,
+        timestamp: new Date().toISOString(),
+      });
+    } finally {
+      setSending(false);
+    }
+  };
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || sending || backendOffline) return;
+    if (!input.trim() || sending) return;
+
+    if (engineMode === 'local-apk' || backendOffline) {
+      await runLocalPrompt(input);
+      return;
+    }
+
     const promptText = input.trim();
     const userMsg: AgentMessage = {
       id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -292,6 +398,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
         }
         return { role: m.role, content: m.content };
       });
+    const recentToolHistory = buildRecentToolHistory();
     appendPersistedMessage(userMsg);
     setInput('');
     setSending(true);
@@ -302,6 +409,9 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
         activeProject,
         activeApk: resolvedActiveApk ?? undefined,
         availableApks,
+        currentDestination,
+        themePreference,
+        recentToolHistory,
       });
       const assistantMsg: AgentMessage = {
         id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -312,12 +422,16 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
         toolCalls: res.toolCalls,
         stagedPatchIds: res.stagedPatchIds,
         workflowStages: res.workflowStages,
+        clientActions: res.clientActions,
       };
       appendPersistedMessage(assistantMsg);
       if (res.stagedPatchIds.length > 0) {
         await loadPatchesAndAudits();
         setSelectedPatchId(res.stagedPatchIds[0]);
         onNotify(`Gemini staged ${res.stagedPatchIds.length} patch(es) in Live Change View for your approval.`);
+      }
+      if (res.clientActions && res.clientActions.length > 0) {
+        onExecuteClientActions?.(res.clientActions);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gemini request failed';
@@ -377,9 +491,27 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
     }
   };
 
+  const handleRunLocalApkAudit = async () => {
+    setAuditing(true);
+    try {
+      const target = /\.(apk|apks|xapk)$/i.test(auditTarget.trim()) ? auditTarget.trim() : resolvedActiveApk;
+      const res = await api.runLocalApkAudit(target);
+      setAudits((prev) => [res.report, ...prev]);
+      onAuditCompleted(res.report);
+      onNotify(`On-device APK audit complete: ${res.report.findings.length} finding(s).`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'On-device APK audit failed', 'error');
+    } finally {
+      setAuditing(false);
+    }
+  };
+
   const handleRunAudit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (backendOffline) return;
+    if (backendOffline || engineMode === 'local-apk') {
+      await handleRunLocalApkAudit();
+      return;
+    }
     setAuditing(true);
     try {
       const res = await api.runProjectAudit(auditTarget.trim());
@@ -459,84 +591,156 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
         </div>
       </div>
 
-      {/* Model Availability Bar */}
+      {/* Engine Mode & Model Availability Bar */}
       <div
-        className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
-          modelStatus?.available ? 'bg-panel border-slate-800' : 'bg-amber-950/20 border-amber-500/40'
+        className={`rounded-xl border px-4 py-3 space-y-3 text-xs ${
+          engineMode === 'local-apk' || modelStatus?.available
+            ? 'bg-panel border-slate-800'
+            : 'bg-amber-950/20 border-amber-500/40'
         }`}
       >
-        <div className="flex items-center gap-2.5 min-w-0">
-          {modelStatus?.available ? (
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          ) : (
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-          )}
-          <div className="min-w-0">
-            <p className="text-slate-100 font-medium">
-              Active Model: <span className="font-mono text-cyan-300">{modelStatus?.activeModel ?? 'gemini-3.5-flash-lite'}</span>
-              {' · '}
-              <span className={modelStatus?.available ? 'text-emerald-400' : 'text-amber-300'}>
-                {backendOffline
-                  ? 'Backend Server Required'
-                  : checkingModel
-                    ? 'Verifying live API...'
-                    : modelStatus?.available
-                      ? 'Verified Available'
-                      : modelStatus && !modelStatus.apiKeyConfigured
-                        ? 'Server Secret Required'
-                        : 'Verification Unavailable'}
-              </span>
-            </p>
-            {backendOffline ? (
-              <p className="text-amber-200/90 mt-0.5 break-words">
-                Gemini runs through your backend server using its <span className="font-mono">GEMINI_API_KEY</span> secret. Connect your Backend Server URL in Settings to chat and audit.
-              </p>
-            ) : (
-              modelStatus?.error && <p className="text-amber-200/90 mt-0.5 break-words">{modelStatus.error}</p>
-            )}
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto max-w-full">
-          {backendOffline && onOpenSettings && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center p-0.5 bg-canvas border border-slate-800 rounded-lg max-w-full">
             <button
               type="button"
-              onClick={onOpenSettings}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-400 text-slate-950 font-semibold text-xs hover:bg-amber-300 whitespace-nowrap shrink-0"
+              onClick={() => setEngineMode('local-apk')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap ${
+                engineMode === 'local-apk'
+                  ? 'bg-cyan-500/18 text-cyan-300 border border-cyan-500/35'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
             >
-              Configure Server URL
+              <Cpu className="w-3.5 h-3.5" />
+              On-Device Reverse Engineer
             </button>
+            <button
+              type="button"
+              onClick={() => setEngineMode('gemini-server')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap ${
+                engineMode === 'gemini-server'
+                  ? 'bg-cyan-500/18 text-cyan-300 border border-cyan-500/35'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Gemini Server Agent
+            </button>
+          </div>
+
+          {engineMode === 'local-apk' ? (
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto max-w-full">
+              {availableApks.length > 0 && (
+                <select
+                  aria-label="Target APK for On-Device Reverse Engineer"
+                  value={resolvedActiveApk ?? ''}
+                  onChange={(e) => setSelectedLocalApk(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg bg-canvas border border-slate-700 font-mono text-xs text-slate-200 min-w-0 flex-1 sm:flex-none max-w-full"
+                >
+                  {availableApks.map((apk) => (
+                    <option key={apk} value={apk}>
+                      {apk.split('/').pop()}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-medium whitespace-nowrap">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Ready Locally (0ms Wait)
+              </span>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto max-w-full">
+              {backendOffline && onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-400 text-slate-950 font-semibold text-xs hover:bg-amber-300 whitespace-nowrap shrink-0"
+                >
+                  Configure Server URL
+                </button>
+              )}
+              <select
+                aria-label="Explicitly select verified Gemini model"
+                disabled={backendOffline}
+                value={modelStatus?.activeModel ?? 'gemini-3.5-flash-lite'}
+                onChange={(e) => handleModelSwitch(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg bg-canvas border border-slate-700 font-mono text-xs text-slate-200 min-w-0 flex-1 sm:flex-none max-w-full disabled:opacity-50"
+              >
+                {(
+                  modelStatus?.supportedAlternatives ?? [
+                    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', note: '' },
+                    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', note: '' },
+                  ]
+                ).map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label} ({opt.id})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={checkingModel || backendOffline}
+                onClick={() => checkModel(undefined, false, true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-slate-200 hover:border-cyan-500/50 whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingModel ? 'animate-spin' : ''}`} />
+                {checkingModel ? 'Verifying...' : 'Verify'}
+              </button>
+            </div>
           )}
-          <select
-            aria-label="Explicitly select verified Gemini model"
-            disabled={backendOffline}
-            value={modelStatus?.activeModel ?? 'gemini-3.5-flash-lite'}
-            onChange={(e) => handleModelSwitch(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg bg-canvas border border-slate-700 font-mono text-xs text-slate-200 min-w-0 flex-1 sm:flex-none max-w-full disabled:opacity-50"
-          >
-            {(
-              modelStatus?.supportedAlternatives ?? [
-                { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', note: '' },
-                { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', note: '' },
-              ]
-            ).map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label} ({opt.id})
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            disabled={checkingModel || backendOffline}
-            onClick={() => checkModel(undefined, false, true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-slate-200 hover:border-cyan-500/50 whitespace-nowrap shrink-0 disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${checkingModel ? 'animate-spin' : ''}`} />
-            {checkingModel ? 'Verifying...' : 'Verify'}
-          </button>
+        </div>
+
+        <div className="flex items-start gap-2.5 min-w-0 pt-2 border-t border-slate-800/70">
+          {engineMode === 'local-apk' ? (
+            <>
+              <Cpu className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-slate-100 font-medium">
+                  Local Static Engine ·{' '}
+                  <span className="text-emerald-400">Runs directly on your device without Render or external servers</span>
+                </p>
+                <p className="text-slate-400 mt-0.5 break-words">
+                  Instantly decodes AXML manifests, permissions, exported components, DEX Smali/pseudo-Java, network endpoints, and security findings for any uploaded APK.
+                </p>
+              </div>
+            </>
+          ) : (
+            <>
+              {modelStatus?.available ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              )}
+              <div className="min-w-0">
+                <p className="text-slate-100 font-medium">
+                  Active Model: <span className="font-mono text-cyan-300">{modelStatus?.activeModel ?? 'gemini-3.5-flash-lite'}</span>
+                  {' · '}
+                  <span className={modelStatus?.available ? 'text-emerald-400' : 'text-amber-300'}>
+                    {backendOffline
+                      ? 'Backend Server Required'
+                      : checkingModel
+                        ? 'Verifying live API...'
+                        : modelStatus?.available
+                          ? 'Verified Available'
+                          : modelStatus && !modelStatus.apiKeyConfigured
+                            ? 'Server Secret Required'
+                            : 'Verification Unavailable'}
+                  </span>
+                </p>
+                {backendOffline ? (
+                  <p className="text-amber-200/90 mt-0.5 break-words">
+                    Gemini runs strictly on your backend server via <span className="font-mono">GEMINI_API_KEY</span>. Switch to <strong>On-Device Reverse Engineer</strong> above for instant local APK analysis, or connect a server URL in Settings.
+                  </p>
+                ) : (
+                  modelStatus?.error && <p className="text-amber-200/90 mt-0.5 break-words">{modelStatus.error}</p>
+                )}
+              </div>
+            </>
+          )}
         </div>
       </div>
 
-      {/* Sub-Tab 1: Autonomous Coding Agent Chat */}
+      {/* Sub-Tab 1: Autonomous Coding Agent & On-Device APK Reverse Engineer */}
       {subTab === 'agent' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-8 bg-panel border border-slate-800 rounded-xl flex flex-col min-h-[540px]">
@@ -559,22 +763,52 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
               {messages.length === 0 ? (
                 <div className="space-y-3 py-4">
                   <p className="text-sm text-slate-300">
-                    Enter an engineering or APK reverse-engineering task below. The agent inspects real workspace files and decoded APKs (AXML manifest, ARSC resources, layouts, DEX Smali/pseudo-Java), stages conflict-checked diffs for manual approval, runs sandboxed verification, and remembers context across turns.
+                    {engineMode === 'local-apk'
+                      ? 'Run instant on-device APK reverse engineering right here with zero server latency. Inspect decoded AndroidManifest.xml, permissions, exported components, DEX Smali/pseudo-Java classes, endpoints, and security risks.'
+                      : 'Enter an engineering or APK reverse-engineering task below. The agent inspects real workspace files and decoded APKs (AXML manifest, ARSC resources, layouts, DEX Smali/pseudo-Java), stages conflict-checked diffs for manual approval, runs sandboxed verification, and remembers context across turns.'}
                   </p>
                   {resolvedActiveApk && (
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() =>
-                          setInput(
-                            `Reverse engineer ${resolvedActiveApk}: inspect the decoded AndroidManifest.xml, permissions, exported components, layouts, and DEX classes, and summarize architecture and security findings.`,
-                          )
-                        }
+                        onClick={() => {
+                          const p = `Reverse engineer ${resolvedActiveApk}: inspect the decoded AndroidManifest.xml, permissions, exported components, layouts, and DEX classes, and summarize architecture and security findings.`;
+                          if (engineMode === 'local-apk') {
+                            void runLocalPrompt(p);
+                          } else {
+                            setInput(p);
+                          }
+                        }}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/12 border border-cyan-500/35 text-xs font-medium text-cyan-300 hover:bg-cyan-500/20"
                       >
                         <Sparkles className="w-3.5 h-3.5" />
                         Reverse Engineer {resolvedActiveApk.split('/').pop()}
                       </button>
+                      {engineMode === 'local-apk' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void runLocalPrompt('manifest')}
+                            className="px-2.5 py-1.5 rounded-lg bg-elevated border border-slate-700 text-xs text-slate-200 hover:border-cyan-500/50"
+                          >
+                            Manifest XML
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void runLocalPrompt('endpoints')}
+                            className="px-2.5 py-1.5 rounded-lg bg-elevated border border-slate-700 text-xs text-slate-200 hover:border-cyan-500/50"
+                          >
+                            Endpoints &amp; Secrets
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void runLocalPrompt('layouts')}
+                            className="px-2.5 py-1.5 rounded-lg bg-elevated border border-slate-700 text-xs text-slate-200 hover:border-cyan-500/50"
+                          >
+                            Decoded Layouts
+                          </button>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -589,7 +823,13 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                     }`}
                   >
                     <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
-                      <span>{m.role === 'user' ? 'Developer' : `Gemini Agent · ${m.model ?? 'error'}`}</span>
+                      <span>
+                        {m.role === 'user'
+                          ? 'Developer'
+                          : m.model?.startsWith('On-Device')
+                            ? m.model
+                            : `Gemini Agent · ${m.model ?? 'error'}`}
+                      </span>
                       <span>{new Date(m.timestamp).toLocaleTimeString()}</span>
                     </div>
 
@@ -607,9 +847,23 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                             <span className="truncate">
                               {tc.toolName} → {tc.summary}
                             </span>
-                            <span className={tc.status === 'ok' ? 'text-emerald-400 shrink-0' : 'text-rose-400 shrink-0'}>
-                              {tc.status} · {tc.durationMs}ms
-                            </span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className={tc.status === 'ok' ? 'text-emerald-400' : 'text-rose-400'}>
+                                {tc.status} · {tc.durationMs}ms
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setInput(
+                                    `Recall and re-run ${tc.toolName} with args ${JSON.stringify(tc.args ?? {})}`,
+                                  )
+                                }
+                                title={`Recall ${tc.toolName} into prompt`}
+                                className="px-1.5 py-0.5 rounded border border-slate-700 text-[10px] text-cyan-300 hover:border-cyan-500/60 hover:bg-cyan-500/10"
+                              >
+                                Recall
+                              </button>
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -619,6 +873,21 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                       <p className="text-xs font-mono text-rose-300">{m.error}</p>
                     ) : (
                       <div className="text-sm text-slate-200 whitespace-pre-wrap leading-relaxed">{m.content}</div>
+                    )}
+
+                    {m.clientActions && m.clientActions.length > 0 && onExecuteClientActions && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {m.clientActions.map((act, idx) => (
+                          <button
+                            key={`${m.id}_act_${idx}`}
+                            type="button"
+                            onClick={() => onExecuteClientActions([act])}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/12 border border-emerald-500/35 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+                          >
+                            {act.label}
+                          </button>
+                        ))}
+                      </div>
                     )}
 
                     {m.stagedPatchIds && m.stagedPatchIds.length > 0 && (
@@ -642,24 +911,32 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
             <form onSubmit={handleSend} className="p-4 border-t border-slate-800 flex items-center gap-2.5">
               <input
                 type="text"
-                aria-label="Prompt Gemini Autonomous Development Agent"
+                aria-label={
+                  engineMode === 'local-apk'
+                    ? 'Prompt On-Device APK Reverse Engineer'
+                    : 'Prompt Gemini Autonomous Development Agent'
+                }
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                placeholder="Describe a feature, bug fix, APK trace, or build/test task..."
+                placeholder={
+                  engineMode === 'local-apk'
+                    ? 'Try: "reverse engineer", "manifest", "endpoints", "decompile MainActivity", or "search token"...'
+                    : 'Describe a feature, bug fix, APK trace, or build/test task...'
+                }
                 className="flex-1 px-3.5 py-2.5 rounded-lg bg-canvas border border-slate-700 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
               />
               <button
                 type="submit"
-                disabled={sending || backendOffline || !input.trim()}
+                disabled={sending || (engineMode === 'gemini-server' && backendOffline) || !input.trim()}
                 className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-sm hover:bg-cyan-400 disabled:opacity-50 whitespace-nowrap"
               >
                 <Send className="w-4 h-4" />
-                {sending ? 'Working...' : 'Send'}
+                {sending ? 'Working...' : engineMode === 'local-apk' ? 'Analyze' : 'Send'}
               </button>
             </form>
           </div>
 
-          {/* Right Panel: Project Map, Auto-Repair & 14-Tool Registry */}
+          {/* Right Panel: Project Map, Auto-Repair & Tool Registry */}
           <aside className="lg:col-span-4 space-y-4">
             {/* Section 3: Project Index Map */}
             <div className="bg-panel border border-slate-800 rounded-xl p-4 space-y-3 text-xs">
@@ -670,7 +947,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  disabled={loadingIndex || backendOffline}
+                  disabled={loadingIndex}
                   onClick={() => void loadProjectIndex(activeProject || 'projects', true)}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-700 text-[11px] text-slate-300 hover:bg-slate-800 disabled:opacity-50"
                 >
@@ -923,18 +1200,27 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
               </button>
             )}
             <button
+              type="button"
+              disabled={auditing || (!resolvedActiveApk && !/\.(apk|apks|xapk)$/i.test(auditTarget.trim()))}
+              onClick={() => void handleRunLocalApkAudit()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-elevated border border-cyan-500/40 text-cyan-300 font-semibold text-xs hover:bg-cyan-500/15 disabled:opacity-50 whitespace-nowrap"
+            >
+              <Cpu className="w-3.5 h-3.5" />
+              {auditing ? 'Auditing...' : 'On-Device APK Audit'}
+            </button>
+            <button
               type="submit"
-              disabled={auditing || backendOffline || !auditTarget.trim()}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-xs hover:bg-cyan-400 disabled:opacity-50"
+              disabled={auditing || (engineMode === 'gemini-server' && backendOffline) || !auditTarget.trim()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-xs hover:bg-cyan-400 disabled:opacity-50 whitespace-nowrap"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              {auditing ? 'Auditing...' : 'Run Audit'}
+              {auditing ? 'Auditing...' : engineMode === 'local-apk' || backendOffline ? 'Run Local Audit' : 'Run Gemini Audit'}
             </button>
           </form>
 
           {audits.length === 0 ? (
             <div className="bg-panel border border-slate-800 rounded-xl p-8 text-xs text-slate-400">
-              No audit reports yet. Enter a workspace folder or file path above and click <strong>Run Project Audit</strong>.
+              No audit reports yet. Click <strong>On-Device APK Audit</strong> for instant local static security analysis (no Render server required), or enter a workspace path and run a Gemini Server Audit.
             </div>
           ) : (
             audits.map((rep) => (

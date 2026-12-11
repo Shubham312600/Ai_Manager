@@ -8,6 +8,7 @@ import {
   Code2,
   Crosshair,
   FolderOpen,
+  GitBranch,
   History,
   Home,
   Mail,
@@ -25,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AgentClientAction,
   DestinationId,
   DetectedRuntime,
   ExecutionResult,
@@ -40,6 +42,7 @@ import {
   setCloudSyncUserId,
   syncCloudWorkspaceOnSignIn,
 } from './services/api';
+import { localWorkstation } from './services/localWorkstation';
 import {
   completePendingRedirectSignIn,
   connectGoogleDrive,
@@ -65,6 +68,7 @@ import { ApkStudioView } from './components/ApkStudioView';
 import { AiAgentView } from './components/AiAgentView';
 import { BuildTerminalLabView } from './components/BuildTerminalLabView';
 import { ArchiveCloudView } from './components/ArchiveCloudView';
+import { GitHubWorkspaceView } from './components/GitHubWorkspaceView';
 import { GmailWorkspaceView } from './components/GmailWorkspaceView';
 import { SystemSettingsView } from './components/SystemSettingsView';
 import {
@@ -110,6 +114,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: 'Cloud & System',
     items: [
       { id: 'drive', label: 'Google Drive', icon: Cloud },
+      { id: 'git', label: 'GitHub & Git', icon: GitBranch },
       { id: 'gmail', label: 'Gmail', icon: Mail },
       { id: 'network', label: 'Network Storage', icon: Network },
       { id: 'plugins', label: 'Plugins', icon: Puzzle },
@@ -372,6 +377,31 @@ export default function App() {
       navigate('ai');
     },
     [navigate],
+  );
+
+  const handleExecuteAgentActions = useCallback(
+    (actions: AgentClientAction[]) => {
+      for (const action of actions) {
+        if (action.type === 'navigate') {
+          navigate(action.destination);
+          notify(`AI opened ${action.label.replace(/^Open\s+/i, '')}`);
+        } else if (action.type === 'open_apk') {
+          handleOpenInApk(action.apkPath, action.mode);
+          notify(`AI opened ${action.apkPath.split('/').pop()} in APK ${action.mode === 'explorer' ? 'Explorer' : 'Workshop'}`);
+        } else if (action.type === 'open_file') {
+          handleOpenInCodeStudio(action.filePath, action.mode ?? 'editor');
+          notify(`AI opened ${action.filePath.split('/').pop()} in Code Studio`);
+        } else if (action.type === 'set_theme') {
+          setThemePreference(action.theme);
+          saveThemePreference(action.theme);
+          applyTheme(action.theme);
+          notify(`AI switched theme to ${action.theme}`);
+        } else if (action.type === 'refresh_workspace') {
+          void refreshOverview();
+        }
+      }
+    },
+    [handleOpenInApk, handleOpenInCodeStudio, navigate, notify, refreshOverview],
   );
 
   const handleAddBookmark = useCallback(
@@ -759,9 +789,17 @@ export default function App() {
               activeFile={activeFile}
               activeProject={activeProject}
               activeApk={activeApkPath}
-              availableApks={overview?.stats?.apks?.map((a) => a.path) ?? []}
+              availableApks={Array.from(
+                new Set([
+                  ...(overview?.stats?.apks?.map((a) => a.path) ?? []),
+                  ...localWorkstation.listApks().apks.map((a) => a.path),
+                ]),
+              )}
+              currentDestination={destination}
+              themePreference={themePreference}
               backendOffline={backendOffline}
               onOpenSettings={() => navigate('settings')}
+              onExecuteClientActions={handleExecuteAgentActions}
               onPatchApplied={() => void refreshOverview()}
               onAuditCompleted={handleAuditCompleted}
               onModelChanged={handleModelChanged}
@@ -787,10 +825,25 @@ export default function App() {
             <ArchiveCloudView
               mode={destination}
               initialArchivePath={activeArchivePath}
+              userId={user?.uid ?? null}
+              accountEmail={user?.email ?? null}
               driveAccessToken={driveToken}
               onConnectDrive={handleConnectDrive}
               onDisconnectDrive={handleDisconnectDrive}
               onOpenInApk={(p) => handleOpenInApk(p, 'workshop')}
+              onWorkspaceMutated={() => void refreshOverview()}
+              onNotify={notify}
+            />
+          )}
+
+          {destination === 'git' && (
+            <GitHubWorkspaceView
+              backendOffline={backendOffline}
+              onAskAiAboutRepo={handleAskAi}
+              onOpenImportedFolder={(projectPath) => {
+                setActiveProject(projectPath);
+                navigate('files');
+              }}
               onWorkspaceMutated={() => void refreshOverview()}
               onNotify={notify}
             />

@@ -20,6 +20,13 @@ import type { ArchiveInspection, FileEntry } from '../types/workstation';
 import { api, formatBytes, getWorkstationMode, resolveApiUrl } from '../services/api';
 import { localWorkstation } from '../services/localWorkstation';
 import { openGoogleDrivePicker, type PickedDriveFile } from '../services/googleWorkspace';
+import {
+  backupWorkspaceToDriveVault,
+  DRIVE_VAULT_FOLDER_NAME,
+  getDriveVaultStatus,
+  restoreWorkspaceFromDriveVault,
+  type DriveVaultStatus,
+} from '../services/driveStorageBackend';
 
 interface DriveFileItem {
   id: string;
@@ -42,6 +49,8 @@ interface NetworkProfile {
 interface ArchiveCloudViewProps {
   mode: 'archive' | 'drive' | 'network';
   initialArchivePath: string | null;
+  userId?: string | null;
+  accountEmail?: string | null;
   driveAccessToken: string | null;
   onConnectDrive: () => Promise<void>;
   onDisconnectDrive: () => void;
@@ -55,6 +64,8 @@ const NETWORK_PROFILES_KEY = 'ai_manager_network_profiles_v1';
 export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
   mode,
   initialArchivePath,
+  userId,
+  accountEmail,
   driveAccessToken,
   onConnectDrive,
   onDisconnectDrive,
@@ -89,10 +100,15 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
     | { type: 'delete'; file: DriveFileItem }
     | { type: 'createFolder'; name: string }
     | { type: 'upload'; workspacePath: string }
+    | { type: 'vaultBackup' }
   >(null);
   const [executingDriveAction, setExecutingDriveAction] = useState(false);
   const [openingPicker, setOpeningPicker] = useState(false);
   const [pickedFiles, setPickedFiles] = useState<PickedDriveFile[]>([]);
+  const [vaultStatus, setVaultStatus] = useState<DriveVaultStatus | null>(null);
+  const [vaultLoading, setVaultLoading] = useState(false);
+  const [vaultProgress, setVaultProgress] = useState<string | null>(null);
+  const [restoringVault, setRestoringVault] = useState(false);
 
   // Network Storage state
   const [profiles, setProfiles] = useState<NetworkProfile[]>(() => {
@@ -194,9 +210,28 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
     [driveAccessToken, onDisconnectDrive, onNotify],
   );
 
+  const loadVaultStatus = useCallback(async () => {
+    if (!driveAccessToken) {
+      setVaultStatus(null);
+      return;
+    }
+    setVaultLoading(true);
+    try {
+      const status = await getDriveVaultStatus(driveAccessToken);
+      setVaultStatus(status);
+    } catch {
+      // keep existing state if transient error
+    } finally {
+      setVaultLoading(false);
+    }
+  }, [driveAccessToken]);
+
   useEffect(() => {
     if (mode === 'drive' && driveAccessToken) {
       void fetchDriveFiles(driveQuery);
+      void loadVaultStatus();
+    } else if (!driveAccessToken) {
+      setVaultStatus(null);
     }
   }, [mode, driveAccessToken]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -312,13 +347,48 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
         });
         if (!res.ok) throw new Error(`Drive upload failed (${res.status})`);
         onNotify(`Uploaded "${fileName}" to Google Drive`);
+      } else if (pendingDriveAction.type === 'vaultBackup') {
+        const result = await backupWorkspaceToDriveVault(driveAccessToken, {
+          userId,
+          accountHint: accountEmail ?? userId ?? null,
+          onProgress: (stage) => setVaultProgress(stage),
+        });
+        setVaultProgress(null);
+        await loadVaultStatus();
+        const skippedNote =
+          result.apkBinariesSkipped > 0 ? ` (${result.apkBinariesSkipped} >100 MB APK skipped)` : '';
+        onNotify(
+          `Drive Vault updated: ${result.fileCount} files, ${result.apkBinariesUploaded} APK binaries, ${result.apkSnapshotCount} reverse-engineering snapshots, and ${result.chatCount} chat messages saved${skippedNote}.`,
+        );
       }
       setPendingDriveAction(null);
       await fetchDriveFiles(driveQuery);
     } catch (err) {
+      setVaultProgress(null);
       onNotify(err instanceof Error ? err.message : 'Google Drive operation failed', 'error');
     } finally {
       setExecutingDriveAction(false);
+    }
+  };
+
+  const handleRestoreFromDriveVault = async () => {
+    if (!driveAccessToken) return;
+    setRestoringVault(true);
+    setVaultProgress('Starting restore from Google Drive Vault...');
+    try {
+      const res = await restoreWorkspaceFromDriveVault(driveAccessToken, {
+        userId,
+        onProgress: (stage) => setVaultProgress(stage),
+      });
+      onWorkspaceMutated();
+      onNotify(
+        `Restored from Drive Vault: ${res.restoredFiles} files, ${res.restoredApkBinaries} APK binaries, ${res.restoredApkSnapshots} APK analyses, and ${res.restoredChatMessages} chat messages.`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to restore from Google Drive Vault', 'error');
+    } finally {
+      setRestoringVault(false);
+      setVaultProgress(null);
     }
   };
 
@@ -714,9 +784,9 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
           <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-8 max-w-xl mx-auto text-center space-y-5">
             <Cloud className="w-10 h-10 text-cyan-400 mx-auto" />
             <div className="space-y-1.5">
-              <h3 className="text-base font-semibold text-slate-100">Authorize Google Drive &amp; Picker Access</h3>
+              <h3 className="text-base font-semibold text-slate-100">Authorize Google Drive &amp; Cross-Account Storage Vault</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Google Workspace authorization grants access to Google Drive, Google Picker, and Gmail for this browser session. Every Drive write, upload, or delete requires explicit confirmation.
+                Connect Google Drive to back up and restore your uploaded APKs, reverse-engineering reports, workspace files, bookmarks, and AI chat history across account/ID changes, plus browse Drive and Google Picker. Every Drive write requires explicit confirmation.
               </p>
             </div>
             <div className="flex justify-center">
@@ -758,6 +828,90 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
           </div>
         ) : (
           <div className="space-y-5">
+            {/* Cross-Account Google Drive Storage Backend (AI Manager Vault) */}
+            <div className="bg-slate-900/90 border border-cyan-500/35 rounded-lg p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <HardDrive className="w-4 h-4 text-cyan-400" />
+                    <h3 className="text-sm font-semibold text-slate-100">
+                      Drive Storage Backend ({DRIVE_VAULT_FOLDER_NAME})
+                    </h3>
+                  </div>
+                  <p className="text-xs text-slate-400 max-w-2xl">
+                    Save your uploaded APKs (up to 100 MB each), reverse-engineering snapshots, workspace files, bookmarks, and AI chat history directly to your Google Drive so you can restore everything even if you switch login IDs or devices.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={executingDriveAction || restoringVault}
+                    onClick={() => setPendingDriveAction({ type: 'vaultBackup' })}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 disabled:opacity-50"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    Backup Workspace &amp; APKs to Drive
+                  </button>
+                  <button
+                    type="button"
+                    disabled={executingDriveAction || restoringVault || !vaultStatus?.exists}
+                    onClick={() => void handleRestoreFromDriveVault()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-cyan-500/40 bg-cyan-500/10 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-40"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {restoringVault ? 'Restoring Vault...' : 'Restore from Drive Vault'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={vaultLoading}
+                    onClick={() => void loadVaultStatus()}
+                    className="inline-flex items-center gap-1 px-2.5 py-2 rounded-md border border-slate-700 bg-slate-950 text-xs text-slate-300 hover:bg-slate-800"
+                    title="Refresh Drive Vault status"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${vaultLoading ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
+              </div>
+
+              {vaultProgress && (
+                <div className="text-xs font-mono text-cyan-300 bg-slate-950 border border-cyan-500/30 rounded px-3 py-2">
+                  {vaultProgress}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
+                <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+                  <div className="text-[11px] text-slate-500">Vault Status</div>
+                  <div className={`font-semibold mt-0.5 ${vaultStatus?.exists ? 'text-emerald-400' : 'text-slate-300'}`}>
+                    {vaultLoading ? 'Checking...' : vaultStatus?.exists ? 'Synced in Drive' : 'No Backup Yet'}
+                  </div>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+                  <div className="text-[11px] text-slate-500">Saved Files</div>
+                  <div className="font-mono font-semibold text-slate-100 mt-0.5 tabular-nums">
+                    {vaultStatus?.fileCount ?? 0}
+                  </div>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+                  <div className="text-[11px] text-slate-500">Saved APKs</div>
+                  <div className="font-mono font-semibold text-slate-100 mt-0.5 tabular-nums">
+                    {vaultStatus?.apkBinaryCount ?? 0} bin / {vaultStatus?.apkCount ?? 0} total
+                  </div>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+                  <div className="text-[11px] text-slate-500">Chat Messages</div>
+                  <div className="font-mono font-semibold text-slate-100 mt-0.5 tabular-nums">
+                    {vaultStatus?.chatCount ?? 0}
+                  </div>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded p-2.5">
+                  <div className="text-[11px] text-slate-500">Last Backup</div>
+                  <div className="font-mono text-slate-300 mt-0.5 truncate" title={vaultStatus?.backedUpAt ?? ''}>
+                    {vaultStatus?.backedUpAt ? new Date(vaultStatus.backedUpAt).toLocaleString() : '—'}
+                  </div>
+                </div>
+              </div>
+            </div>
             {pickedFiles.length > 0 && (
               <div className="bg-slate-900/90 border border-cyan-500/40 rounded-lg p-4 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
@@ -955,6 +1109,8 @@ export const ArchiveCloudView: React.FC<ArchiveCloudViewProps> = ({
                       `Create a new folder named "${pendingDriveAction.name}" in your Google Drive root?`}
                     {pendingDriveAction.type === 'upload' &&
                       `Upload local workspace file "${pendingDriveAction.workspacePath}" to your Google Drive?`}
+                    {pendingDriveAction.type === 'vaultBackup' &&
+                      `Create or update the "${DRIVE_VAULT_FOLDER_NAME}" backup folder in your Google Drive with your current workspace files, uploaded APK binaries (up to 100 MB each), reverse-engineering snapshots, bookmarks, and AI chat history?`}
                   </p>
                 </div>
               </div>

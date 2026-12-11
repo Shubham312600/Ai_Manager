@@ -1,4 +1,5 @@
 import express from 'express';
+import cookieParser from 'cookie-parser';
 import multer from 'multer';
 import path from 'node:path';
 import os from 'node:os';
@@ -65,10 +66,33 @@ import {
   setSelectedModel,
   type AgentActiveContext,
 } from './server/services/geminiAgent.ts';
+import {
+  buildGitHubAuthorizeUrl,
+  consumeOAuthState,
+  createOAuthState,
+  deleteSessionToken,
+  exchangeGitHubCodeForToken,
+  getGitHubUserProfile,
+  getRedirectUri,
+  getSessionEntry,
+  getSessionToken,
+  importGitHubRepoToWorkspace,
+  inspectGitHubRepo,
+  isAllowedRequestOrigin,
+  isGitHubOAuthConfigured,
+  listUserGitHubRepos,
+  OAUTH_NONCE_COOKIE,
+  OAUTH_SESSION_COOKIE,
+  readGitHubRepoFile,
+  renderOAuthCallbackHtml,
+  saveSessionToken,
+  searchPublicGitHubRepos,
+} from './server/services/githubService.ts';
 import type { CompactApkAiSnapshot } from './src/utils/cloudSyncHelpers.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
+app.set('trust proxy', 1);
 
 function normalizeOrigin(raw?: string): string | null {
   if (!raw) return null;
@@ -100,6 +124,7 @@ app.use('/api', (req, res, next) => {
 
   if (origin && (isSameHost || ALLOWED_CROSS_ORIGINS.has(origin))) {
     res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
@@ -111,6 +136,7 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
+app.use(cookieParser());
 app.use(express.json({ limit: '15mb' }));
 
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
@@ -767,7 +793,15 @@ app.post('/api/gemini/chat', async (req, res) => {
       activeContext?: AgentActiveContext;
     };
     if (!prompt?.trim()) return res.status(400).json({ error: 'Prompt is required' });
-    const result = await runGeminiAgentTurn({ prompt, history, activeContext });
+    const sessionId = typeof req.cookies?.[OAUTH_SESSION_COOKIE] === 'string' ? req.cookies[OAUTH_SESSION_COOKIE] : null;
+    const ghSession = getSessionEntry(sessionId);
+    // Strip any client-supplied githubAccessToken and inject strictly from HttpOnly server session
+    const sanitizedContext: AgentActiveContext = {
+      ...(activeContext ?? {}),
+      githubAccessToken: ghSession?.accessToken ?? null,
+      githubConnectedLogin: ghSession?.user?.login ?? null,
+    };
+    const result = await runGeminiAgentTurn({ prompt, history, activeContext: sanitizedContext });
     res.json(result);
   } catch (err) {
     handleApiError(res, err, 502);
@@ -856,6 +890,206 @@ app.post('/api/patches/:id/:action', async (req, res) => {
     const force = Boolean((req.body as { force?: boolean } | undefined)?.force);
     const result = await resolveStagedPatch(req.params.id, action, force);
     res.json(result);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+// ============================================================================
+// GITHUB OAUTH 2.0 & PUBLIC / CONNECTED REPOSITORY ROUTES
+// ============================================================================
+app.get(['/api/auth/github/url', '/api/auth/url'], (_req, res) => {
+  try {
+    const configured = isGitHubOAuthConfigured();
+    const redirectUri = getRedirectUri();
+    if (!configured) {
+      return res.json({
+        configured: false,
+        redirectUri,
+        url: null,
+        message: 'Add GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET in Settings -> Secrets to enable GitHub sign-in.',
+      });
+    }
+    const { state, nonce } = createOAuthState();
+    res.cookie(OAUTH_NONCE_COOKIE, nonce, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      path: '/auth/callback',
+      maxAge: 10 * 60 * 1000,
+    });
+    const url = buildGitHubAuthorizeUrl(state);
+    res.json({ configured: true, redirectUri, url });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+  const errorParam = typeof req.query.error === 'string' ? req.query.error : '';
+  const errorDesc = typeof req.query.error_description === 'string' ? req.query.error_description : '';
+  const code = typeof req.query.code === 'string' ? req.query.code : '';
+  const state = typeof req.query.state === 'string' ? req.query.state : '';
+  const nonceCookie = typeof req.cookies?.[OAUTH_NONCE_COOKIE] === 'string' ? req.cookies[OAUTH_NONCE_COOKIE] : '';
+
+  res.clearCookie(OAUTH_NONCE_COOKIE, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    path: '/auth/callback',
+  });
+
+  if (errorParam) {
+    return res
+      .status(200)
+      .type('html')
+      .send(renderOAuthCallbackHtml({ type: 'GITHUB_AUTH_ERROR', message: errorDesc || errorParam }));
+  }
+
+  if (!code || !consumeOAuthState(state, nonceCookie)) {
+    return res
+      .status(200)
+      .type('html')
+      .send(
+        renderOAuthCallbackHtml({
+          type: 'GITHUB_AUTH_ERROR',
+          message: 'OAuth state validation failed or expired. Please try connecting GitHub again.',
+        }),
+      );
+  }
+
+  try {
+    const { accessToken, scope } = await exchangeGitHubCodeForToken(code);
+    const user = await getGitHubUserProfile(accessToken);
+    const sessionId = saveSessionToken(accessToken, scope, user);
+    res.cookie(OAUTH_SESSION_COOKIE, sessionId, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      path: '/',
+      maxAge: 24 * 60 * 60 * 1000,
+    });
+    return res
+      .status(200)
+      .type('html')
+      .send(renderOAuthCallbackHtml({ type: 'GITHUB_AUTH_SUCCESS', login: user.login }));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'GitHub token exchange failed.';
+    return res
+      .status(200)
+      .type('html')
+      .send(renderOAuthCallbackHtml({ type: 'GITHUB_AUTH_ERROR', message: msg }));
+  }
+});
+
+app.get('/api/auth/github/status', async (req, res) => {
+  try {
+    const configured = isGitHubOAuthConfigured();
+    const redirectUri = getRedirectUri();
+    const sessionId = typeof req.cookies?.[OAUTH_SESSION_COOKIE] === 'string' ? req.cookies[OAUTH_SESSION_COOKIE] : null;
+    const entry = getSessionEntry(sessionId);
+    if (!entry) {
+      return res.json({ connected: false, configured, redirectUri, user: null });
+    }
+    let user = entry.user ?? null;
+    if (!user) {
+      try {
+        user = await getGitHubUserProfile(entry.accessToken);
+        entry.user = user;
+      } catch {
+        deleteSessionToken(sessionId);
+        return res.json({ connected: false, configured, redirectUri, user: null });
+      }
+    }
+    res.json({ connected: true, configured, redirectUri, user });
+  } catch (err) {
+    handleApiError(res, err, 500);
+  }
+});
+
+app.post('/api/auth/github/logout', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin)) {
+    return res.status(403).json({ error: 'Forbidden origin for session logout.' });
+  }
+  const sessionId = typeof req.cookies?.[OAUTH_SESSION_COOKIE] === 'string' ? req.cookies[OAUTH_SESSION_COOKIE] : null;
+  deleteSessionToken(sessionId);
+  res.clearCookie(OAUTH_SESSION_COOKIE, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    path: '/',
+  });
+  res.json({ ok: true });
+});
+
+app.get('/api/git/my-repos', async (req, res) => {
+  try {
+    const sessionId = typeof req.cookies?.[OAUTH_SESSION_COOKIE] === 'string' ? req.cookies[OAUTH_SESSION_COOKIE] : null;
+    const token = getSessionToken(sessionId);
+    if (!token) {
+      return res.status(401).json({ error: 'Not signed in to GitHub.' });
+    }
+    const repos = await listUserGitHubRepos(token, Number(req.query.limit) || 40);
+    res.json({ repos });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/git/search', async (req, res) => {
+  try {
+    const q = String(req.query.q ?? '').trim();
+    const limit = Number(req.query.limit) || 15;
+    const sessionId = typeof req.cookies?.[OAUTH_SESSION_COOKIE] === 'string' ? req.cookies[OAUTH_SESSION_COOKIE] : null;
+    const token = getSessionToken(sessionId);
+    const found = await searchPublicGitHubRepos(q, token, limit);
+    res.json(found);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/git/repo', async (req, res) => {
+  try {
+    const repo = String(req.query.repo ?? '').trim();
+    const dirPath = String(req.query.path ?? '').trim();
+    const ref = req.query.ref ? String(req.query.ref).trim() : undefined;
+    const sessionId = typeof req.cookies?.[OAUTH_SESSION_COOKIE] === 'string' ? req.cookies[OAUTH_SESSION_COOKIE] : null;
+    const token = getSessionToken(sessionId);
+    const data = await inspectGitHubRepo(repo, { dirPath, ref, accessToken: token });
+    res.json(data);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/git/file', async (req, res) => {
+  try {
+    const repo = String(req.query.repo ?? '').trim();
+    const filePath = String(req.query.path ?? '').trim();
+    const ref = req.query.ref ? String(req.query.ref).trim() : undefined;
+    const sessionId = typeof req.cookies?.[OAUTH_SESSION_COOKIE] === 'string' ? req.cookies[OAUTH_SESSION_COOKIE] : null;
+    const token = getSessionToken(sessionId);
+    const data = await readGitHubRepoFile(repo, filePath, { ref, accessToken: token });
+    res.json(data);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/git/import', async (req, res) => {
+  try {
+    const sessionId = typeof req.cookies?.[OAUTH_SESSION_COOKIE] === 'string' ? req.cookies[OAUTH_SESSION_COOKIE] : null;
+    if (sessionId && !isAllowedRequestOrigin(req.headers.origin)) {
+      return res.status(403).json({ error: 'Forbidden origin for authenticated Git import.' });
+    }
+    const token = getSessionToken(sessionId);
+    const { repo, ref } = req.body as { repo?: string; ref?: string };
+    const imported = await importGitHubRepoToWorkspace(String(repo ?? ''), {
+      ref: ref?.trim() || undefined,
+      accessToken: token,
+    });
+    res.json(imported);
   } catch (err) {
     handleApiError(res, err);
   }

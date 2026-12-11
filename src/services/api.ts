@@ -1,13 +1,18 @@
 import type {
+  AgentClientAction,
   AgentToolCallLog,
   ApkAnalysisReport,
   ArchiveInspection,
   CheckpointRecord,
+  DestinationId,
   DetectedRuntime,
   ExecutionResult,
   FileEntry,
   FileProperties,
   GeminiModelStatus,
+  GitHubRepoContentItem,
+  GitHubRepoSummary,
+  GitHubStatusResponse,
   ProjectAuditReport,
   ProjectIndexMap,
   RecycleBinEntry,
@@ -25,6 +30,12 @@ import {
   saveCloudWorkspaceFile,
 } from './firebaseClient';
 import type { CompactApkAiSnapshot } from '../utils/cloudSyncHelpers';
+import {
+  buildLocalApkAuditReport,
+  runOnDeviceApkReverseEngineer,
+  tryRunLocalAppControlOrRecall,
+  type LocalReverseEngineerResult,
+} from '../utils/localApkReverseEngineer';
 
 const API_BASE_STORAGE_KEY = 'ai_manager_api_base_url_v1';
 
@@ -421,7 +432,14 @@ async function fetchWithTimeout(input: string, init?: RequestInit, timeoutMs?: n
 async function apiJson<T>(url: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
   let res: Response;
   try {
-    res = await fetchWithTimeout(resolveApiUrl(url), init, timeoutMs);
+    res = await fetchWithTimeout(
+      resolveApiUrl(url),
+      {
+        credentials: 'include',
+        ...init,
+      },
+      timeoutMs,
+    );
   } catch (err) {
     const base = getApiBaseUrl();
     if (base && isAiStudioPreviewUrl(base)) {
@@ -1236,34 +1254,44 @@ export const api = {
       activeApk?: string;
       availableApks?: string[];
       apkSnapshots?: CompactApkAiSnapshot[];
+      currentDestination?: DestinationId;
+      themePreference?: 'dark' | 'light' | 'system';
+      recentToolHistory?: {
+        toolName: string;
+        args: Record<string, unknown>;
+        summary: string;
+        status: 'ok' | 'error';
+        timestamp: string;
+      }[];
     },
   ) => {
-    // Automatically enrich context with local/cloud APK snapshots so Gemini can inspect & recall ANY uploaded APK
+    // Automatically enrich context with ALL local/cloud APK snapshots so Gemini can inspect & recall ANY uploaded APK
     const localApks = localWorkstation.listApks().apks.map((a) => a.path);
     const mergedApkPaths = Array.from(
       new Set([...(activeContext.availableApks || []), ...localApks, ...(activeContext.activeApk ? [activeContext.activeApk] : [])]),
     );
     let snapshots = activeContext.apkSnapshots ?? localWorkstation.getAllApkSnapshots();
 
-    // If activeApk is in localWorkstation but not yet analyzed into a snapshot, decode it on the fly!
-    if (
-      activeContext.activeApk &&
-      !snapshots.some((s) => s.originalPath === activeContext.activeApk) &&
-      localWorkstation.hasEntry(activeContext.activeApk)
-    ) {
+    // Auto-decode up to 6 local APKs that don't yet have a cached snapshot so AI sees every uploaded APK immediately
+    const missingLocalApks = mergedApkPaths
+      .filter((p) => !snapshots.some((s) => s.originalPath === p) && localWorkstation.hasEntry(p))
+      .slice(0, 6);
+    for (const apkPath of missingLocalApks) {
       try {
-        await localWorkstation.analyzeApk(activeContext.activeApk);
-        snapshots = localWorkstation.getAllApkSnapshots();
+        await localWorkstation.analyzeApk(apkPath);
       } catch {
         // non-fatal
       }
     }
+    if (missingLocalApks.length > 0) {
+      snapshots = localWorkstation.getAllApkSnapshots();
+    }
 
-    // Prioritize activeApk snapshot first, cap to 4 snapshots to keep HTTP body compact
+    // Prioritize activeApk snapshot first, cap to 6 snapshots to keep HTTP body compact
     const sortedSnapshots = [
       ...snapshots.filter((s) => s.originalPath === activeContext.activeApk),
       ...snapshots.filter((s) => s.originalPath !== activeContext.activeApk),
-    ].slice(0, 4);
+    ].slice(0, 6);
 
     return apiJson<{
       reply: string;
@@ -1271,6 +1299,7 @@ export const api = {
       toolCalls: AgentToolCallLog[];
       stagedPatchIds: string[];
       workflowStages?: string[];
+      clientActions?: AgentClientAction[];
     }>('/api/gemini/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1301,6 +1330,7 @@ export const api = {
       toolCalls: AgentToolCallLog[];
       stagedPatchIds: string[];
       workflowStages?: string[];
+      clientActions?: AgentClientAction[];
     }>('/api/gemini/repair', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1313,6 +1343,56 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ targetPath, apkSnapshot }),
     });
+  },
+  runLocalApkReverseEngineer: async (
+    prompt: string,
+    apkPath?: string | null,
+    opts?: {
+      availableApks?: string[];
+      recentToolHistory?: { toolName: string; args: Record<string, unknown>; summary: string; timestamp: string }[];
+    },
+  ): Promise<LocalReverseEngineerResult & { apkPath: string }> => {
+    const localApks = localWorkstation.listApks().apks.map((a) => a.path);
+    const mergedApks = Array.from(new Set([...(opts?.availableApks ?? []), ...localApks, ...(apkPath ? [apkPath] : [])]));
+    const resolvedPath = apkPath || mergedApks[0] || '';
+
+    const appControlRes = tryRunLocalAppControlOrRecall(prompt, {
+      availableApks: mergedApks,
+      activeApk: resolvedPath || null,
+      recentToolHistory: opts?.recentToolHistory,
+    });
+    if (appControlRes) {
+      return {
+        ...appControlRes,
+        apkPath: resolvedPath,
+      };
+    }
+
+    if (!resolvedPath) {
+      throw new Error(
+        'No APK is loaded yet. Upload or import an APK in APK Workshop or File Manager first (or ask "open apk workshop").',
+      );
+    }
+    const { report } =
+      localWorkstation.hasEntry(resolvedPath) || Boolean(localWorkstation.getApkSnapshot(resolvedPath))
+        ? await localWorkstation.analyzeApk(resolvedPath)
+        : await api.analyzeApk(resolvedPath);
+    return {
+      ...runOnDeviceApkReverseEngineer(prompt, report),
+      apkPath: resolvedPath,
+    };
+  },
+  runLocalApkAudit: async (apkPath?: string | null): Promise<{ report: ProjectAuditReport }> => {
+    const localApks = localWorkstation.listApks().apks.map((a) => a.path);
+    const resolvedPath = apkPath || localApks[0] || '';
+    if (!resolvedPath) {
+      throw new Error('Select or upload an APK path (e.g. apks/app.apk) to run the On-Device Security Audit.');
+    }
+    const { report: apkReport } =
+      localWorkstation.hasEntry(resolvedPath) || Boolean(localWorkstation.getApkSnapshot(resolvedPath))
+        ? await localWorkstation.analyzeApk(resolvedPath)
+        : await api.analyzeApk(resolvedPath);
+    return { report: buildLocalApkAuditReport(apkReport) };
   },
   listAudits: () =>
     withLocalFallback(
@@ -1350,6 +1430,186 @@ export const api = {
         }),
       () => localWorkstation.resolvePatch(id, action, force),
     ),
+
+  // GitHub OAuth & Public/Connected Repository Endpoints
+  githubStatus: () =>
+    apiJson<GitHubStatusResponse>('/api/auth/github/status', { cache: 'no-store' }),
+  githubAuthUrl: () =>
+    apiJson<{ configured: boolean; redirectUri: string; url: string | null; message?: string }>(
+      '/api/auth/github/url',
+      { cache: 'no-store' },
+    ),
+  githubLogout: () =>
+    apiJson<{ ok: boolean }>('/api/auth/github/logout', { method: 'POST' }),
+  listMyGitHubRepos: (limit = 40) =>
+    apiJson<{ repos: GitHubRepoSummary[] }>(`/api/git/my-repos?limit=${limit}`),
+  searchPublicGitHubRepos: async (query: string, limit = 15): Promise<{ totalCount: number; repos: GitHubRepoSummary[] }> => {
+    try {
+      return await apiJson<{ totalCount: number; repos: GitHubRepoSummary[] }>(
+        `/api/git/search?q=${encodeURIComponent(query)}&limit=${limit}`,
+      );
+    } catch (err) {
+      if (!isBackendUnavailableError(err)) throw err;
+      // Direct read-only public GitHub API fallback in On-Device Mode
+      const res = await fetch(
+        `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}&sort=stars&order=desc&per_page=${Math.min(20, limit)}`,
+        { headers: { Accept: 'application/vnd.github+json' } },
+      );
+      if (!res.ok) throw new Error(`Public GitHub search failed (HTTP ${res.status})`);
+      const data = (await res.json()) as { total_count?: number; items?: Record<string, unknown>[] };
+      return {
+        totalCount: Number(data.total_count || 0),
+        repos: (data.items || []).map((r) => ({
+          fullName: String(r.full_name || ''),
+          name: String(r.name || ''),
+          owner: String(((r.owner ?? {}) as { login?: string }).login || ''),
+          description: typeof r.description === 'string' ? r.description : null,
+          private: Boolean(r.private),
+          htmlUrl: String(r.html_url || ''),
+          defaultBranch: String(r.default_branch || 'main'),
+          language: typeof r.language === 'string' ? r.language : null,
+          stars: Number(r.stargazers_count || 0),
+          forks: Number(r.forks_count || 0),
+          updatedAt: String(r.updated_at || ''),
+          topics: Array.isArray(r.topics) ? r.topics.map(String).slice(0, 10) : [],
+        })),
+      };
+    }
+  },
+  inspectGitHubRepo: async (
+    repo: string,
+    dirPath = '',
+    ref?: string,
+  ): Promise<{
+    repo: GitHubRepoSummary;
+    dirPath: string;
+    ref: string;
+    entries: GitHubRepoContentItem[];
+    readmeSnippet: string | null;
+  }> => {
+    const qs = new URLSearchParams({ repo });
+    if (dirPath) qs.set('path', dirPath);
+    if (ref) qs.set('ref', ref);
+    try {
+      return await apiJson<{
+        repo: GitHubRepoSummary;
+        dirPath: string;
+        ref: string;
+        entries: GitHubRepoContentItem[];
+        readmeSnippet: string | null;
+      }>(`/api/git/repo?${qs.toString()}`);
+    } catch (err) {
+      if (!isBackendUnavailableError(err)) throw err;
+      const cleaned = repo
+        .trim()
+        .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
+        .replace(/\.git$/i, '')
+        .replace(/^\/+|\/+$/g, '');
+      const parts = cleaned.split('/');
+      if (parts.length < 2) throw new Error('Use owner/repo format (e.g. facebook/react).');
+      const [owner, repoName] = parts;
+      const metaRes = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`);
+      if (!metaRes.ok) throw new Error(`GitHub repo not found (HTTP ${metaRes.status})`);
+      const meta = (await metaRes.json()) as Record<string, unknown>;
+      const defaultBranch = ref || String(meta.default_branch || 'main');
+      const pathSeg = dirPath ? `/${dirPath.split('/').map(encodeURIComponent).join('/')}` : '';
+      const contentsRes = await fetch(
+        `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents${pathSeg}?ref=${encodeURIComponent(defaultBranch)}`,
+      );
+      if (!contentsRes.ok) throw new Error(`Failed to list repo files (HTTP ${contentsRes.status})`);
+      const listRaw = (await contentsRes.json()) as Record<string, unknown> | Record<string, unknown>[];
+      const list = Array.isArray(listRaw) ? listRaw : [listRaw];
+      return {
+        repo: {
+          fullName: String(meta.full_name || `${owner}/${repoName}`),
+          name: String(meta.name || repoName),
+          owner: String(((meta.owner ?? {}) as { login?: string }).login || owner),
+          description: typeof meta.description === 'string' ? meta.description : null,
+          private: Boolean(meta.private),
+          htmlUrl: String(meta.html_url || ''),
+          defaultBranch,
+          language: typeof meta.language === 'string' ? meta.language : null,
+          stars: Number(meta.stargazers_count || 0),
+          forks: Number(meta.forks_count || 0),
+          updatedAt: String(meta.updated_at || ''),
+          topics: Array.isArray(meta.topics) ? meta.topics.map(String) : [],
+        },
+        dirPath,
+        ref: defaultBranch,
+        entries: list
+          .map((item) => ({
+            name: String(item.name || ''),
+            path: String(item.path || ''),
+            type: (item.type === 'dir' ? 'dir' : 'file') as GitHubRepoContentItem['type'],
+            size: Number(item.size || 0),
+            htmlUrl: typeof item.html_url === 'string' ? item.html_url : null,
+          }))
+          .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1)),
+        readmeSnippet: null,
+      };
+    }
+  },
+  readGitHubFile: async (
+    repo: string,
+    filePath: string,
+    ref?: string,
+  ): Promise<{ fullName: string; path: string; ref: string; size: number; content: string; truncated: boolean }> => {
+    const qs = new URLSearchParams({ repo, path: filePath });
+    if (ref) qs.set('ref', ref);
+    try {
+      return await apiJson<{ fullName: string; path: string; ref: string; size: number; content: string; truncated: boolean }>(
+        `/api/git/file?${qs.toString()}`,
+      );
+    } catch (err) {
+      if (!isBackendUnavailableError(err)) throw err;
+      const cleaned = repo
+        .trim()
+        .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
+        .replace(/\.git$/i, '')
+        .replace(/^\/+|\/+$/g, '');
+      const [owner, repoName] = cleaned.split('/');
+      const pathSeg = filePath.split('/').map(encodeURIComponent).join('/');
+      const res = await fetch(
+        `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/contents/${pathSeg}${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`,
+      );
+      if (!res.ok) throw new Error(`Failed to read GitHub file (HTTP ${res.status})`);
+      const data = (await res.json()) as { content?: string; size?: number; path?: string };
+      const decoded = data.content ? atob(data.content.replace(/\n/g, '')) : '';
+      return {
+        fullName: `${owner}/${repoName}`,
+        path: data.path || filePath,
+        ref: ref || 'default',
+        size: Number(data.size || decoded.length),
+        content: decoded.slice(0, 120_000),
+        truncated: decoded.length > 120_000,
+      };
+    }
+  },
+  importGitHubRepo: async (
+    repo: string,
+    ref?: string,
+  ): Promise<{
+    fullName: string;
+    branch: string;
+    targetDir: string;
+    importedFiles: string[];
+    skippedFiles: number;
+    totalBytes: number;
+  }> => {
+    const imported = await apiJson<{
+      fullName: string;
+      branch: string;
+      targetDir: string;
+      importedFiles: string[];
+      skippedFiles: number;
+      totalBytes: number;
+    }>('/api/git/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repo, ref }),
+    });
+    return imported;
+  },
 };
 
 export function formatBytes(bytes: number): string {

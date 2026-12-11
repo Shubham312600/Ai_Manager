@@ -22,9 +22,18 @@ import {
   readApkEntryContent,
   traceLayoutElementToCodeAsync,
 } from './apkEngine.ts';
+import {
+  importGitHubRepoToWorkspace,
+  inspectGitHubRepo,
+  listUserGitHubRepos,
+  readGitHubRepoFile,
+  searchPublicGitHubRepos,
+} from './githubService.ts';
 import type {
+  AgentClientAction,
   AgentToolCallLog,
   AuditFinding,
+  DestinationId,
   ExecutionResult,
   GeminiModelStatus,
   ProjectAuditReport,
@@ -33,12 +42,54 @@ import type {
 } from '../../src/types/workstation';
 import type { CompactApkAiSnapshot } from '../../src/utils/cloudSyncHelpers.ts';
 
+export interface ToolRecallEntry {
+  toolName: string;
+  args: Record<string, unknown>;
+  summary: string;
+  status: 'ok' | 'error';
+  timestamp: string;
+}
+
 export interface AgentActiveContext {
   activeFile?: string;
   activeProject?: string;
   activeApk?: string;
   availableApks?: string[];
   apkSnapshots?: CompactApkAiSnapshot[];
+  currentDestination?: DestinationId;
+  themePreference?: 'dark' | 'light' | 'system';
+  recentToolHistory?: ToolRecallEntry[];
+  /** Strictly populated server-side from HttpOnly OAuth session cookie — never from client input. */
+  githubAccessToken?: string | null;
+  githubConnectedLogin?: string | null;
+}
+
+const VALID_DESTINATIONS = new Set<DestinationId>([
+  'home',
+  'files',
+  'code',
+  'ai',
+  'lab',
+  'apk-workshop',
+  'apk-explorer',
+  'build',
+  'archive',
+  'network',
+  'drive',
+  'git',
+  'gmail',
+  'terminal',
+  'plugins',
+  'settings',
+]);
+
+const serverToolRecallMemory: ToolRecallEntry[] = [];
+
+function recordToolRecall(entry: ToolRecallEntry): void {
+  serverToolRecallMemory.push(entry);
+  if (serverToolRecallMemory.length > 80) {
+    serverToolRecallMemory.splice(0, serverToolRecallMemory.length - 80);
+  }
 }
 
 export const REQUESTED_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
@@ -521,12 +572,22 @@ export function deriveWorkflowStages(toolCalls: AgentToolCallLog[], stagedPatchI
     names.has('inspect_apk_dex_class') ||
     names.has('search_apk') ||
     names.has('trace_apk_element') ||
-    names.has('list_apks');
+    names.has('list_apks') ||
+    names.has('list_apk_entries') ||
+    names.has('list_my_github_repos') ||
+    names.has('search_public_github_repos') ||
+    names.has('inspect_github_repo') ||
+    names.has('read_github_file');
   if (inspected) stages.push('Inspect');
 
   if (inspected || stagedPatchIds.length > 0) stages.push('Plan');
 
-  if (names.has('propose_patch') || names.has('create_checkpoint') || stagedPatchIds.length > 0) {
+  if (
+    names.has('propose_patch') ||
+    names.has('create_checkpoint') ||
+    names.has('import_github_repo') ||
+    stagedPatchIds.length > 0
+  ) {
     stages.push('Implement');
     stages.push('Review');
   }
@@ -562,10 +623,22 @@ export const AGENT_TOOL_DESCRIPTIONS: { name: string; summary: string }[] = [
   { name: 'inspect_build_capabilities', summary: 'Check real host compilers, runtimes & build files' },
   { name: 'list_apks', summary: 'List imported, local, and cloud-synced Android APK artifacts' },
   { name: 'inspect_apk', summary: 'Decode AXML manifest, permissions, resources, layouts & DEX/Smali' },
+  { name: 'list_apk_entries', summary: 'List all internal files, assets, libs, layouts & DEX inside an APK' },
   { name: 'read_apk_entry', summary: 'Read internal APK XML/AXML, assets, JSON, or hex preview' },
   { name: 'inspect_apk_dex_class', summary: 'Decompile/reconstruct Smali & pseudo-Java for DEX classes' },
   { name: 'search_apk', summary: 'Search DEX classes, methods, strings, ARSC & XML inside an APK' },
   { name: 'trace_apk_element', summary: 'Trace APK UI widget to R.id, handler & DEX evidence' },
+  { name: 'get_app_state', summary: 'Inspect live app screen, open file/APK, theme & loaded artifacts' },
+  { name: 'control_app_navigate', summary: 'Navigate the app UI directly to any workstation screen' },
+  { name: 'open_apk_in_studio', summary: 'Open any uploaded APK inside APK Workshop or APK Explorer' },
+  { name: 'open_file_in_studio', summary: 'Open any workspace file inside Code Studio (editor/preview/hex)' },
+  { name: 'set_app_theme', summary: 'Switch app theme between dark, light, or system' },
+  { name: 'recall_tool_history', summary: 'Recall previous tool executions, inspected APKs & findings' },
+  { name: 'list_my_github_repos', summary: 'List repositories from the user’s connected GitHub account' },
+  { name: 'search_public_github_repos', summary: 'Search any public GitHub repository by name or topic' },
+  { name: 'inspect_github_repo', summary: 'Inspect files, branches & README of any public or connected GitHub repo' },
+  { name: 'read_github_file', summary: 'Read source code or docs directly from any public or connected GitHub repo' },
+  { name: 'import_github_repo', summary: 'Import a public or connected GitHub repository into workspace/projects' },
 ];
 
 const AGENT_TOOLS: FunctionDeclaration[] = [
@@ -790,6 +863,158 @@ const AGENT_TOOLS: FunctionDeclaration[] = [
       required: ['apkId', 'layoutFile', 'nodeId'],
     },
   },
+  {
+    name: 'list_apk_entries',
+    description:
+      'List internal files and folders inside an APK archive (with optional path prefix or text filter like "res/layout", "assets/", "lib/", ".dex", ".xml") so you can inspect every file inside the APK.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        apkPath: { type: Type.STRING, description: 'Workspace-relative APK path (or leave empty for active APK).' },
+        filter: { type: Type.STRING, description: 'Optional substring/extension filter (e.g. "res/layout", "assets", ".so").' },
+        limit: { type: Type.INTEGER, description: 'Maximum entries to return (default 150, max 400).' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'get_app_state',
+    description:
+      'Inspect the live state of AI Manager (current open tab/screen, active project, active file, active APK, all loaded/synced APKs, theme, and recent tool count).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: 'control_app_navigate',
+    description:
+      'Control the AI Manager app UI by navigating directly to any screen (home, files, code, ai, lab, build, terminal, apk-workshop, apk-explorer, archive, drive, gmail, network, plugins, settings).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        destination: {
+          type: Type.STRING,
+          description:
+            'Target screen ID: home, files, code, ai, lab, build, terminal, apk-workshop, apk-explorer, archive, drive, gmail, network, plugins, or settings.',
+        },
+      },
+      required: ['destination'],
+    },
+  },
+  {
+    name: 'open_apk_in_studio',
+    description:
+      'Open an uploaded/synced APK directly inside APK Workshop or APK Explorer and make it the active APK in the app.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        apkPath: { type: Type.STRING, description: 'Workspace-relative APK path (or leave empty for first available APK).' },
+        mode: { type: Type.STRING, description: '"workshop" (default) or "explorer".' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'open_file_in_studio',
+    description: 'Open any workspace file directly inside Code Studio in editor, preview, or hex mode.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        filePath: { type: Type.STRING, description: 'Workspace-relative file path to open.' },
+        mode: { type: Type.STRING, description: '"editor" (default), "preview", or "hex".' },
+      },
+      required: ['filePath'],
+    },
+  },
+  {
+    name: 'set_app_theme',
+    description: 'Switch the AI Manager app appearance theme.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        theme: { type: Type.STRING, description: '"dark", "light", or "system".' },
+      },
+      required: ['theme'],
+    },
+  },
+  {
+    name: 'recall_tool_history',
+    description:
+      'Recall previously executed tools, inspected APK paths, arguments, and summaries from earlier turns in this workstation session.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        filter: { type: Type.STRING, description: 'Optional tool name or keyword filter (e.g. "apk", "inspect_apk", "search").' },
+        limit: { type: Type.INTEGER, description: 'Max number of recent tool records to recall (default 20).' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'list_my_github_repos',
+    description: 'List repositories belonging to the user’s connected GitHub account (requires GitHub OAuth sign-in).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        limit: { type: Type.INTEGER, description: 'Maximum repositories to return (default 25).' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'search_public_github_repos',
+    description:
+      'Search publicly available GitHub repositories by repository name, owner/repo, or topic without requiring login.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Repository name, owner/repo, or keywords (e.g. "jadx", "facebook/react").' },
+        limit: { type: Type.INTEGER, description: 'Max results to return (default 10).' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'inspect_github_repo',
+    description:
+      'Inspect any public GitHub repository (or connected private repo) by name ("owner/repo" or GitHub URL), returning metadata, files/folders, and README snippet.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: { type: Type.STRING, description: 'Repository in "owner/repo" format or GitHub URL.' },
+        dirPath: { type: Type.STRING, description: 'Optional subdirectory path inside the repository.' },
+        ref: { type: Type.STRING, description: 'Optional branch, tag, or commit SHA.' },
+      },
+      required: ['repo'],
+    },
+  },
+  {
+    name: 'read_github_file',
+    description: 'Read a source or documentation file directly from any public GitHub repository (or connected private repo).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: { type: Type.STRING, description: 'Repository in "owner/repo" format or GitHub URL.' },
+        filePath: { type: Type.STRING, description: 'Relative file path inside the repo (e.g. "package.json", "src/index.ts").' },
+        ref: { type: Type.STRING, description: 'Optional branch, tag, or commit SHA.' },
+      },
+      required: ['repo', 'filePath'],
+    },
+  },
+  {
+    name: 'import_github_repo',
+    description:
+      'Safely import source files from any public GitHub repository (or connected private repo) into workspace/projects/git_<owner>_<repo>.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: { type: Type.STRING, description: 'Repository in "owner/repo" format or GitHub URL.' },
+        ref: { type: Type.STRING, description: 'Optional branch, tag, or commit SHA.' },
+      },
+      required: ['repo'],
+    },
+  },
 ];
 
 function formatNumberedContent(content: string, maxChars = 22_000): string {
@@ -991,6 +1216,7 @@ export async function executeAgentTool(
   args: Record<string, unknown>,
   stagedIds: string[],
   activeContext?: AgentActiveContext,
+  clientActions: AgentClientAction[] = [],
 ): Promise<{ result: unknown; log: AgentToolCallLog }> {
   const start = Date.now();
   const id = `tc_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
@@ -1333,8 +1559,169 @@ export async function executeAgentTool(
       );
       result = trace;
       summary = `Traced ${trace.selectedElement.viewClass} (${trace.candidates.length} candidate handler(s))`;
+    } else if (toolName === 'list_apk_entries') {
+      const data = await resolveApkDataForTool(String(args.apkPath ?? ''), activeContext);
+      const filter = String(args.filter ?? '').trim().toLowerCase();
+      const maxEntries = Math.max(10, Math.min(400, Number(args.limit) || 150));
+      const filtered = filter
+        ? data.entries.filter((e) => e.path.toLowerCase().includes(filter))
+        : data.entries;
+      result = {
+        apkPath: data.apkPath,
+        fileName: data.fileName,
+        totalEntries: data.entries.length,
+        matchedEntries: filtered.length,
+        truncated: filtered.length > maxEntries,
+        entries: filtered.slice(0, maxEntries),
+      };
+      summary = `Listed ${Math.min(filtered.length, maxEntries)}/${filtered.length} file(s) inside ${data.fileName}`;
+    } else if (toolName === 'get_app_state') {
+      const diskApks = await listWorkspaceApks().catch(() => []);
+      const allApks = Array.from(
+        new Set([
+          ...diskApks.map((a) => a.path),
+          ...(activeContext?.availableApks ?? []),
+          ...(activeContext?.apkSnapshots ?? []).map((s) => s.originalPath),
+        ]),
+      );
+      result = {
+        currentDestination: activeContext?.currentDestination ?? 'ai',
+        themePreference: activeContext?.themePreference ?? 'dark',
+        activeProject: activeContext?.activeProject || null,
+        activeFile: activeContext?.activeFile || null,
+        activeApk: activeContext?.activeApk || allApks[0] || null,
+        availableApks: allApks,
+        loadedSnapshotCount: activeContext?.apkSnapshots?.length ?? 0,
+        recentToolCount: (activeContext?.recentToolHistory?.length ?? 0) + serverToolRecallMemory.length,
+      };
+      summary = `App state: screen=${activeContext?.currentDestination ?? 'ai'}, ${allApks.length} APK(s)`;
+    } else if (toolName === 'control_app_navigate') {
+      const dest = String(args.destination ?? '').trim().toLowerCase() as DestinationId;
+      if (!VALID_DESTINATIONS.has(dest)) {
+        throw new Error(`Invalid destination "${dest}". Valid screens: ${Array.from(VALID_DESTINATIONS).join(', ')}`);
+      }
+      clientActions.push({ type: 'navigate', destination: dest, label: `Open ${dest}` });
+      result = { ok: true, destination: dest, note: `Queued navigation to "${dest}" in the app UI.` };
+      summary = `Navigated app to ${dest}`;
+    } else if (toolName === 'open_apk_in_studio') {
+      const data = await resolveApkDataForTool(String(args.apkPath ?? ''), activeContext);
+      const mode = String(args.mode ?? '').toLowerCase() === 'explorer' ? 'explorer' : 'workshop';
+      clientActions.push({
+        type: 'open_apk',
+        apkPath: data.apkPath,
+        mode,
+        label: `Open ${data.fileName} in APK ${mode === 'explorer' ? 'Explorer' : 'Workshop'}`,
+      });
+      result = { ok: true, apkPath: data.apkPath, mode };
+      summary = `Opened ${data.fileName} in APK ${mode === 'explorer' ? 'Explorer' : 'Workshop'}`;
+    } else if (toolName === 'open_file_in_studio') {
+      const filePath = String(args.filePath ?? '').trim();
+      if (!filePath) throw new Error('filePath is required');
+      const rawMode = String(args.mode ?? 'editor').toLowerCase();
+      const mode: 'editor' | 'preview' | 'hex' =
+        rawMode === 'preview' ? 'preview' : rawMode === 'hex' ? 'hex' : 'editor';
+      clientActions.push({
+        type: 'open_file',
+        filePath,
+        mode,
+        label: `Open ${filePath.split('/').pop()} in Code Studio (${mode})`,
+      });
+      result = { ok: true, filePath, mode };
+      summary = `Opened ${filePath} in Code Studio (${mode})`;
+    } else if (toolName === 'set_app_theme') {
+      const rawTheme = String(args.theme ?? '').trim().toLowerCase();
+      if (rawTheme !== 'dark' && rawTheme !== 'light' && rawTheme !== 'system') {
+        throw new Error('theme must be "dark", "light", or "system".');
+      }
+      clientActions.push({ type: 'set_theme', theme: rawTheme, label: `Switch theme to ${rawTheme}` });
+      result = { ok: true, theme: rawTheme };
+      summary = `Switched app theme to ${rawTheme}`;
+    } else if (toolName === 'recall_tool_history') {
+      const filter = String(args.filter ?? '').trim().toLowerCase();
+      const limit = Math.max(1, Math.min(40, Number(args.limit) || 20));
+      const combined = [...(activeContext?.recentToolHistory ?? []), ...serverToolRecallMemory];
+      const deduped: ToolRecallEntry[] = [];
+      const seen = new Set<string>();
+      for (let i = combined.length - 1; i >= 0; i--) {
+        const item = combined[i];
+        const key = `${item.toolName}|${item.summary}|${item.timestamp}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (
+          !filter ||
+          item.toolName.toLowerCase().includes(filter) ||
+          item.summary.toLowerCase().includes(filter) ||
+          JSON.stringify(item.args).toLowerCase().includes(filter)
+        ) {
+          deduped.push(item);
+          if (deduped.length >= limit) break;
+        }
+      }
+      result = { count: deduped.length, history: deduped };
+      summary = `Recalled ${deduped.length} recent tool execution(s)`;
+    } else if (toolName === 'list_my_github_repos') {
+      const token = activeContext?.githubAccessToken;
+      if (!token) {
+        throw new Error(
+          'No GitHub account is connected yet. Open the GitHub & Git screen (or ask me to open git) to sign in with GitHub.',
+        );
+      }
+      const limit = Math.max(1, Math.min(50, Number(args.limit) || 25));
+      const repos = await listUserGitHubRepos(token, limit);
+      result = { count: repos.length, repos };
+      summary = `Listed ${repos.length} repositories from connected GitHub account`;
+    } else if (toolName === 'search_public_github_repos') {
+      const query = String(args.query ?? '').trim();
+      const limit = Math.max(1, Math.min(25, Number(args.limit) || 10));
+      const found = await searchPublicGitHubRepos(query, activeContext?.githubAccessToken, limit);
+      result = found;
+      summary = `Found ${found.repos.length} public GitHub repos for "${query}" (${found.totalCount} total)`;
+    } else if (toolName === 'inspect_github_repo') {
+      const repo = String(args.repo ?? '').trim();
+      const dirPath = String(args.dirPath ?? '').trim();
+      const ref = String(args.ref ?? '').trim() || undefined;
+      const inspected = await inspectGitHubRepo(repo, {
+        dirPath,
+        ref,
+        accessToken: activeContext?.githubAccessToken,
+      });
+      result = inspected;
+      summary = `Inspected GitHub repo ${inspected.repo.fullName}${dirPath ? `/${dirPath}` : ''} (${inspected.entries.length} entries)`;
+    } else if (toolName === 'read_github_file') {
+      const repo = String(args.repo ?? '').trim();
+      const filePath = String(args.filePath ?? '').trim();
+      const ref = String(args.ref ?? '').trim() || undefined;
+      const fileData = await readGitHubRepoFile(repo, filePath, {
+        ref,
+        accessToken: activeContext?.githubAccessToken,
+      });
+      result = fileData;
+      summary = `Read ${fileData.fullName}:${fileData.path} (${fileData.size} bytes)`;
+    } else if (toolName === 'import_github_repo') {
+      const repo = String(args.repo ?? '').trim();
+      const ref = String(args.ref ?? '').trim() || undefined;
+      const imported = await importGitHubRepoToWorkspace(repo, {
+        ref,
+        accessToken: activeContext?.githubAccessToken,
+      });
+      clientActions.push({
+        type: 'refresh_workspace',
+        label: `Refresh workspace (${imported.targetDir})`,
+      });
+      result = imported;
+      summary = `Imported ${imported.importedFiles.length} files from ${imported.fullName} into ${imported.targetDir}`;
     } else {
       throw new Error(`Unknown tool "${toolName}"`);
+    }
+
+    if (toolName !== 'recall_tool_history') {
+      recordToolRecall({
+        toolName,
+        args,
+        summary,
+        status: 'ok',
+        timestamp: new Date().toISOString(),
+      });
     }
 
     return {
@@ -1343,6 +1730,13 @@ export async function executeAgentTool(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    recordToolRecall({
+      toolName,
+      args,
+      summary: msg,
+      status: 'error',
+      timestamp: new Date().toISOString(),
+    });
     return {
       result: { error: msg },
       log: { id, toolName, args, status: 'error', summary: msg, durationMs: Date.now() - start },
@@ -1375,15 +1769,25 @@ function buildAutonomousAgentInstruction(activeContext?: AgentActiveContext): st
     '- Never claim a staged patch is already applied to disk until the user approves it.',
     '- Protect secrets: never print API keys, tokens, passwords, or signing keys.',
     '',
-    '4. APK REVERSE-ENGINEERING & RECALL (CRITICAL)',
-    '- You HAVE direct tool access to uploaded, on-device, and cloud-synced APKs via: list_apks, inspect_apk, read_apk_entry, inspect_apk_dex_class, search_apk, and trace_apk_element.',
-    '- NEVER tell the user you cannot access or reverse engineer an uploaded APK. Always call list_apks / inspect_apk / search_apk / inspect_apk_dex_class / read_apk_entry to read real decoded AXML manifests, layouts, ARSC resources, and DEX Smali/pseudo-Java.',
-    '- Remember and recall previously inspected APKs and findings across conversation turns; if the user refers to "the apk", "this apk", or an earlier finding, re-query or reference the exact active/loaded APK path.',
+    '4. APK REVERSE-ENGINEERING, FULL APP CONTROL & TOOL RECALLING (CRITICAL)',
+    '- You HAVE direct tool access to ALL uploaded, on-device, and cloud-synced APKs via: list_apks, inspect_apk, list_apk_entries, read_apk_entry, inspect_apk_dex_class, search_apk, and trace_apk_element.',
+    '- You CAN directly control the AI Manager app UI using: get_app_state, control_app_navigate, open_apk_in_studio, open_file_in_studio, and set_app_theme.',
+    '- You CAN recall previous tool executions and inspected APKs/files across turns via recall_tool_history.',
+    '- NEVER tell the user you cannot access, list, or reverse engineer an uploaded APK or control the app. Call list_apks / list_apk_entries / inspect_apk / search_apk / inspect_apk_dex_class / read_apk_entry / control_app_navigate / open_apk_in_studio directly.',
+    '- Remember and recall previously inspected APKs and findings across conversation turns; if the user refers to "the apk", "this apk", or an earlier tool call, call recall_tool_history or re-query the exact active/loaded APK path.',
     '- Clearly distinguish original source code, reconstructed DEX/Smali/pseudo-Java, and AI explanations.',
     '- Never promise recovery of exact original source when absent from the APK, and preserve original APKs.',
     '',
+    '4B. GITHUB & PUBLIC REPOSITORY INTEGRATION',
+    '- You CAN search, inspect, read files from, and import ANY publicly available GitHub repository by name ("owner/repo" or search query) via: search_public_github_repos, inspect_github_repo, read_github_file, and import_github_repo.',
+    '- If the user has connected their GitHub account, you can also list and inspect their private/owned repos via list_my_github_repos.',
+    '- When asked about a public GitHub repo by name (e.g. "facebook/react", "skylot/jadx", or just "jadx"), search or inspect it directly with real GitHub tools.',
+    '',
     '5. RESPONSE STYLE (CONCISE & TECHNICAL)',
-    'Structure technical coding and reverse-engineering reports clearly covering: What you understood, What you inspected (with real file paths, APK entries, DEX classes, symbols & line numbers), What you planned/staged, What tests/commands you actually ran, Verification status, and Remaining limitations.',
+    'Structure technical coding and reverse-engineering reports clearly covering: What you understood, What you inspected (with real file paths, APK entries, DEX classes, symbols & line numbers), What you planned/staged or app actions triggered, What tests/commands you actually ran, Verification status, and Remaining limitations.',
+    activeContext?.currentDestination ? `Current app screen: ${activeContext.currentDestination}` : '',
+    activeContext?.themePreference ? `Current app theme: ${activeContext.themePreference}` : '',
+    activeContext?.githubConnectedLogin ? `Connected GitHub account: @${activeContext.githubConnectedLogin}` : '',
     activeContext?.activeFile ? `Active open file: ${activeContext.activeFile}` : '',
     activeContext?.activeProject ? `Active project folder: ${activeContext.activeProject}` : '',
     activeContext?.activeApk ? `Active APK: ${activeContext.activeApk}` : '',
@@ -1391,6 +1795,12 @@ function buildAutonomousAgentInstruction(activeContext?: AgentActiveContext): st
       ? `Available workspace APKs: ${activeContext.availableApks.join(', ')}`
       : '',
     apkSummaries.length > 0 ? `Loaded/Synced APK Snapshots Ready for Tools:\n${apkSummaries.join('\n')}` : '',
+    activeContext?.recentToolHistory && activeContext.recentToolHistory.length > 0
+      ? `Recent Session Tool Recall (${activeContext.recentToolHistory.length} calls):\n${activeContext.recentToolHistory
+          .slice(-8)
+          .map((t) => `- ${t.toolName}(${JSON.stringify(t.args)}): ${t.summary}`)
+          .join('\n')}`
+      : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -1406,11 +1816,13 @@ export async function runGeminiAgentTurn(params: {
   toolCalls: AgentToolCallLog[];
   stagedPatchIds: string[];
   workflowStages: string[];
+  clientActions: AgentClientAction[];
 }> {
   const ai = createGeminiClient();
   const model = selectedModel;
   const toolLogs: AgentToolCallLog[] = [];
   const stagedIds: string[] = [];
+  const clientActions: AgentClientAction[] = [];
 
   const systemInstruction = buildAutonomousAgentInstruction(params.activeContext);
 
@@ -1454,6 +1866,7 @@ export async function runGeminiAgentTurn(params: {
           (call.args as Record<string, unknown>) ?? {},
           stagedIds,
           params.activeContext,
+          clientActions,
         );
         toolLogs.push(exec.log);
         responseParts.push({
@@ -1478,6 +1891,7 @@ export async function runGeminiAgentTurn(params: {
     toolCalls: toolLogs,
     stagedPatchIds: stagedIds,
     workflowStages: deriveWorkflowStages(toolLogs, stagedIds),
+    clientActions,
   };
 }
 

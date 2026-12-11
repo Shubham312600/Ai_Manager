@@ -10,6 +10,7 @@ export type DestinationId =
   | 'archive'
   | 'network'
   | 'drive'
+  | 'git'
   | 'gmail'
   | 'terminal'
   | 'plugins'
@@ -342,6 +343,13 @@ export interface GeminiModelStatus {
   supportedAlternatives: { id: string; label: string; note: string }[];
 }
 
+export type AgentClientAction =
+  | { type: 'navigate'; destination: DestinationId; label: string }
+  | { type: 'open_apk'; apkPath: string; mode: 'workshop' | 'explorer'; label: string }
+  | { type: 'open_file'; filePath: string; mode?: 'editor' | 'preview' | 'hex'; label: string }
+  | { type: 'set_theme'; theme: 'dark' | 'light' | 'system'; label: string }
+  | { type: 'refresh_workspace'; label: string };
+
 export interface AgentToolCallLog {
   id: string;
   toolName: string;
@@ -360,6 +368,7 @@ export interface AgentMessage {
   toolCalls?: AgentToolCallLog[];
   stagedPatchIds?: string[];
   workflowStages?: string[];
+  clientActions?: AgentClientAction[];
   error?: string;
 }
 
@@ -381,4 +390,43 @@ export interface PluginManifest {
   enabled: boolean;
   builtIn: boolean;
   apiVersion: string;
+}
+
+export interface GitHubUserProfile {
+  login: string;
+  name: string | null;
+  avatarUrl: string;
+  htmlUrl: string;
+  publicRepos: number;
+  privateRepos: number;
+}
+
+export interface GitHubRepoSummary {
+  fullName: string;
+  name: string;
+  owner: string;
+  description: string | null;
+  private: boolean;
+  htmlUrl: string;
+  defaultBranch: string;
+  language: string | null;
+  stars: number;
+  forks: number;
+  updatedAt: string;
+  topics: string[];
+}
+
+export interface GitHubRepoContentItem {
+  name: string;
+  path: string;
+  type: 'file' | 'dir' | 'symlink' | 'submodule';
+  size: number;
+  htmlUrl: string | null;
+}
+
+export interface GitHubStatusResponse {
+  connected: boolean;
+  configured: boolean;
+  redirectUri: string;
+  user: GitHubUserProfile | null;
 }
