@@ -347,42 +347,47 @@ function toFileEntry(node: LocalFsNode): FileEntry {
 }
 
 function getLocalRuntimes(): DetectedRuntime[] {
+  const availabilityNote = 'Disabled until an isolated worker is configured.';
   return [
     {
       id: 'browser-js',
-      name: 'On-Device JavaScript Sandbox',
-      command: 'js',
-      available: true,
-      version: 'WebView ES2022',
+      name: 'JavaScript (isolated worker required)',
+      command: 'node',
+      available: false,
+      version: null,
       languages: ['javascript'],
-      sandboxed: true,
+      sandboxed: false,
+      availabilityNote,
     },
     {
       id: 'nodejs',
-      name: 'Host Node.js Runtime',
+      name: 'Node.js',
       command: 'node',
       available: false,
       version: null,
       languages: ['javascript', 'typescript'],
-      sandboxed: true,
+      sandboxed: false,
+      availabilityNote,
     },
     {
       id: 'python3',
-      name: 'Host Python 3 Runtime',
+      name: 'Python 3',
       command: 'python3',
       available: false,
       version: null,
       languages: ['python'],
-      sandboxed: true,
+      sandboxed: false,
+      availabilityNote,
     },
     {
       id: 'gcc',
-      name: 'Host GCC Compiler',
+      name: 'GCC Compiler',
       command: 'gcc',
       available: false,
       version: null,
       languages: ['c', 'cpp'],
-      sandboxed: true,
+      sandboxed: false,
+      availabilityNote,
     },
   ];
 }
@@ -2299,193 +2304,13 @@ export const localWorkstation = {
     };
   },
 
-  executeFile(filePath: string): { result: ExecutionResult } {
-    const state = loadState();
-    const start = Date.now();
-    const file = localWorkstation.readFile(filePath);
-    const ext = extName(file.path);
-    const id = `exec_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
-
-    if (ext !== '.js' && ext !== '.mjs' && ext !== '.cjs') {
-      const result: ExecutionResult = {
-        id,
-        language: ext.replace(/^\./, '') || 'unknown',
-        runtime: 'On-Device JS Sandbox',
-        filePath: file.path,
-        command: `run ${file.path}`,
-        exitCode: 1,
-        stdout: '',
-        stderr: `On-Device Mode can execute JavaScript (.js) files directly. Connect a backend server to execute ${ext || 'native'} files.`,
-        durationMs: Date.now() - start,
-        timedOut: false,
-        timestamp: new Date().toISOString(),
-      };
-      state.executionHistory.unshift(result);
-      persistState(state);
-      return { result };
-    }
-
-    const logs: string[] = [];
-    const errors: string[] = [];
-    const sandboxConsole = {
-      log: (...args: unknown[]) => logs.push(args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ')),
-      info: (...args: unknown[]) => logs.push(args.map(String).join(' ')),
-      warn: (...args: unknown[]) => errors.push(`WARN: ${args.map(String).join(' ')}`),
-      error: (...args: unknown[]) => errors.push(args.map(String).join(' ')),
-    };
-
-    let exitCode = 0;
-    try {
-      const fn = new Function('console', file.content);
-      fn(sandboxConsole);
-    } catch (err) {
-      exitCode = 1;
-      errors.push(err instanceof Error ? `${err.name}: ${err.message}` : String(err));
-    }
-
-    const result: ExecutionResult = {
-      id,
-      language: 'javascript',
-      runtime: 'On-Device JS Sandbox',
-      filePath: file.path,
-      command: `js ${file.path}`,
-      exitCode,
-      stdout: logs.join('\n'),
-      stderr: errors.join('\n'),
-      durationMs: Math.max(1, Date.now() - start),
-      timedOut: false,
-      timestamp: new Date().toISOString(),
-    };
-    state.executionHistory.unshift(result);
-    state.executionHistory = state.executionHistory.slice(0, 30);
-    persistState(state);
-    return { result };
+  executeFile(_filePath: string): { result: ExecutionResult } {
+    throw new Error('Workspace execution is disabled until an isolated worker is configured.');
   },
 
-  runTerminal(command: string, cwd = ''): { result: ExecutionResult } {
-    const start = Date.now();
-    const state = loadState();
-    const trimmed = command.trim();
-    if (!trimmed) throw new Error('Enter a command to execute.');
-    if (/[;&|`$<>]/.test(trimmed)) {
-      throw new Error('Shell metacharacters (;, &, |, `, $, <, >) are blocked in confined terminal.');
-    }
-
-    const parts = trimmed.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((t) => t.replace(/^["']|["']$/g, '')) ?? [];
-    const cmd = parts[0];
-    const args = parts.slice(1);
-    const normCwd = normalizePath(cwd);
-    const resolveTarget = (arg?: string) => {
-      if (!arg || arg === '.') return normCwd;
-      if (arg.startsWith('/')) return normalizePath(arg);
-      return normalizePath(normCwd ? `${normCwd}/${arg}` : arg);
-    };
-
-    let stdout = '';
-    let stderr = '';
-    let exitCode = 0;
-
-    try {
-      if (cmd === 'help') {
-        stdout = 'On-Device Terminal commands: help, pwd, ls, cat, head, tail, wc, find, grep, mkdir, touch, rm, cp, mv, echo, date, node <file.js>';
-      } else if (cmd === 'pwd') {
-        stdout = `/workspace${normCwd ? `/${normCwd}` : ''}`;
-      } else if (cmd === 'date') {
-        stdout = new Date().toISOString();
-      } else if (cmd === 'echo') {
-        stdout = args.join(' ');
-      } else if (cmd === 'ls') {
-        const targetArg = args.find((a) => !a.startsWith('-'));
-        const showAll = args.some((a) => a.startsWith('-') && a.includes('a'));
-        const longFmt = args.some((a) => a.startsWith('-') && a.includes('l'));
-        const listed = localWorkstation.listFiles(resolveTarget(targetArg), { hidden: showAll });
-        stdout = listed.entries.length === 0
-          ? '(empty directory)'
-          : listed.entries
-              .map((e) => (longFmt ? `${e.permissions} ${String(e.size).padStart(8)} ${e.name}${e.isDirectory ? '/' : ''}` : `${e.name}${e.isDirectory ? '/' : ''}`))
-              .join('\n');
-      } else if (cmd === 'cat') {
-        if (!args[0]) throw new Error('Usage: cat <file>');
-        const f = localWorkstation.readFile(resolveTarget(args[0]));
-        stdout = f.isBinary ? `[binary file: ${f.size} bytes]` : f.content;
-      } else if (cmd === 'head' || cmd === 'tail') {
-        const target = args[args.length - 1];
-        if (!target) throw new Error(`Usage: ${cmd} <file>`);
-        const f = localWorkstation.readFile(resolveTarget(target));
-        const lines = f.content.split(/\r?\n/);
-        stdout = (cmd === 'head' ? lines.slice(0, 15) : lines.slice(-15)).join('\n');
-      } else if (cmd === 'wc') {
-        if (!args[0]) throw new Error('Usage: wc <file>');
-        const f = localWorkstation.readFile(resolveTarget(args[0]));
-        const lines = f.content ? f.content.split(/\r?\n/).length : 0;
-        const words = f.content.trim() ? f.content.trim().split(/\s+/).length : 0;
-        stdout = `${lines} lines  ${words} words  ${f.size} bytes  ${f.path}`;
-      } else if (cmd === 'find') {
-        const base = resolveTarget(args[0] && !args[0].startsWith('-') ? args[0] : '.');
-        const all = Object.values(state.nodes)
-          .filter((n) => !base || n.path === base || n.path.startsWith(`${base}/`))
-          .map((n) => n.path)
-          .sort();
-        stdout = all.join('\n') || '(no matches)';
-      } else if (cmd === 'grep') {
-        if (!args[0]) throw new Error('Usage: grep <query> [path]');
-        const { matches } = localWorkstation.searchFiles(args[0], resolveTarget(args[1]), true);
-        stdout = matches.map((m) => `${m.path}${m.matchLine ? `:${m.matchLine}: ${m.snippet}` : ''}`).join('\n') || '(no matches)';
-      } else if (cmd === 'mkdir') {
-        if (!args[0]) throw new Error('Usage: mkdir <folder>');
-        const full = resolveTarget(args[0]);
-        ensureDir(state, full);
-        persistState(state);
-        stdout = `Created directory ${full}`;
-      } else if (cmd === 'touch') {
-        if (!args[0]) throw new Error('Usage: touch <file>');
-        const full = resolveTarget(args[0]);
-        if (!state.nodes[full]) {
-          localWorkstation.writeFile(full, '');
-        }
-        stdout = `Updated ${full}`;
-      } else if (cmd === 'rm') {
-        const target = args.find((a) => !a.startsWith('-'));
-        if (!target) throw new Error('Usage: rm <path>');
-        localWorkstation.deleteEntry(resolveTarget(target), false);
-        stdout = `Moved ${target} to Recycle Bin`;
-      } else if (cmd === 'cp' || cmd === 'mv') {
-        if (args.length < 2) throw new Error(`Usage: ${cmd} <source> <destDir>`);
-        localWorkstation.transferEntry(resolveTarget(args[0]), resolveTarget(args[1]), cmd === 'cp' ? 'copy' : 'move');
-        stdout = `${cmd === 'cp' ? 'Copied' : 'Moved'} ${args[0]} -> ${args[1]}`;
-      } else if (cmd === 'node') {
-        if (args[0] === '-v' || args[0] === '--version') {
-          stdout = 'On-Device JS Sandbox (ES2022)';
-        } else if (args[0]) {
-          const { result } = localWorkstation.executeFile(resolveTarget(args[0]));
-          return { result };
-        } else {
-          throw new Error('Usage: node <file.js>');
-        }
-      } else {
-        exitCode = 127;
-        stderr = `Command "${cmd}" is not available in On-Device Mode. Type "help" for local commands, or connect a remote backend server in Settings.`;
-      }
-    } catch (err) {
-      exitCode = 1;
-      stderr = err instanceof Error ? err.message : String(err);
-    }
-
-    const result: ExecutionResult = {
-      id: `term_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
-      language: 'shell',
-      runtime: 'On-Device Terminal',
-      filePath: null,
-      command: trimmed,
-      exitCode,
-      stdout,
-      stderr,
-      durationMs: Math.max(1, Date.now() - start),
-      timedOut: false,
-      timestamp: new Date().toISOString(),
-    };
-    return { result };
-  },
+  runTerminal(_command: string, _cwd = ''): { result: ExecutionResult } {
+    throw new Error('Terminal execution is disabled until an isolated worker is configured.');
+  }
 
   inspectBuild(projectPath: string) {
     const state = loadState();
