@@ -122,6 +122,7 @@ export class UploadQuota {
 
 interface RateWindow {
   startedAt: number;
+  windowMs: number;
   requests: number;
 }
 
@@ -158,7 +159,7 @@ export class UploadRateLimiter {
           return { allowed: false, retryAfterMs: windowMs };
         }
       }
-      window = { startedAt: now, requests: 0 };
+      window = { startedAt: now, windowMs, requests: 0 };
       this.windows.set(key, window);
     } else if (now < window.startedAt || now - window.startedAt >= windowMs) {
       window = { startedAt: now, requests: 0 };
@@ -178,7 +179,7 @@ export class UploadRateLimiter {
 
   private prune(now: number): void {
     for (const [key, window] of this.windows) {
-      if (now < window.startedAt || now - window.startedAt >= 60 * 60 * 1000) {
+      if (now < window.startedAt || now - window.startedAt >= window.windowMs) {
         this.windows.delete(key);
       }
     }
