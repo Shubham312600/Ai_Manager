@@ -238,8 +238,14 @@ function pruneExpiredChunkUploads() {
   }
 }
 
-function handleApiError(res: express.Response, err: unknown, status = 400) {
+function handleApiError(res: express.Response, err: unknown, fallbackStatus = 400) {
   const message = err instanceof Error ? err.message : String(err);
+  const errorStatus = err && typeof err === 'object' && 'status' in err
+    ? Number((err as { status?: unknown }).status)
+    : NaN;
+  const status = Number.isInteger(errorStatus) && errorStatus >= 400 && errorStatus <= 599
+    ? errorStatus
+    : fallbackStatus;
   res.status(status).json({ error: message });
 }
 
