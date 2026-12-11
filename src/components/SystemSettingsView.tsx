@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Cloud,
   Cpu,
+  ExternalLink,
   KeyRound,
   Lock,
   LogOut,
@@ -512,13 +513,13 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
 
       {/* Appearance & Theme (Dark / Light / System) */}
       <section className="bg-slate-900/90 border border-slate-800 rounded-lg p-5 space-y-4">
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-start gap-2.5">
           {themePreference === 'light' ? (
-            <Sun className="w-5 h-5 text-amber-400" />
+            <Sun className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
           ) : themePreference === 'system' ? (
-            <Monitor className="w-5 h-5 text-cyan-400" />
+            <Monitor className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
           ) : (
-            <Moon className="w-5 h-5 text-cyan-400" />
+            <Moon className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
           )}
           <div>
             <h3 className="text-sm font-semibold text-slate-100">Appearance &amp; Theme</h3>
@@ -568,10 +569,10 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
               >
                 <div className="flex items-center justify-between">
                   <span className="inline-flex items-center gap-2 text-xs font-semibold text-slate-100">
-                    <Icon className="w-4 h-4 text-cyan-400" />
+                    <Icon className="w-4 h-4 text-cyan-400 shrink-0" />
                     {opt.label}
                   </span>
-                  {selected && <CheckCircle2 className="w-4 h-4 text-cyan-400" />}
+                  {selected && <CheckCircle2 className="w-4 h-4 text-cyan-400 shrink-0" />}
                 </div>
                 <div className="text-[11px] text-slate-400 mt-1.5">{opt.note}</div>
               </button>
@@ -582,8 +583,8 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
 
       {/* Account & Cloud Sync */}
       <section className="bg-slate-900/90 border border-slate-800 rounded-lg p-5 space-y-4">
-        <div className="flex items-center gap-2.5">
-          <UserCircle2 className="w-5 h-5 text-cyan-400" />
+        <div className="flex items-start gap-2.5">
+          <UserCircle2 className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
           <div>
             <h3 className="text-sm font-semibold text-slate-100">Account &amp; Cloud Sync</h3>
             <p className="text-xs text-slate-400">
@@ -901,6 +902,38 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
                 )}
               </div>
             </div>
+            <div className="flex flex-wrap gap-2 pt-1">
+              <a
+                href={`https://console.cloud.google.com/apis/credentials/oauthclient?project=${encodeURIComponent(FIREBASE_PROJECT_ID || '')}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-cyan-500/40 bg-cyan-500/10 text-[11px] font-medium text-cyan-300 hover:bg-cyan-500/20"
+              >
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                Create Android OAuth Client
+              </a>
+              <a
+                href={`https://console.firebase.google.com/project/${encodeURIComponent(FIREBASE_PROJECT_ID || '')}/settings/general/android:${encodeURIComponent(androidSigningInfo?.packageName || 'com.aimanager.workstation')}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-slate-700 bg-slate-900 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+              >
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                Firebase SHA-1 Settings
+              </a>
+              <a
+                href={`https://console.cloud.google.com/auth/audience?project=${encodeURIComponent(FIREBASE_PROJECT_ID || '')}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-slate-700 bg-slate-900 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+              >
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                OAuth Test Users
+              </a>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              After saving in Google Cloud Console, wait 1–2 minutes and tap Sign in with Google again — no APK rebuild is required.
+            </p>
           </div>
         )}
       </section>
@@ -908,8 +941,8 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       {/* Gemini Model Policy (Server-side key only, zero API key inputs) */}
       <section className="bg-slate-900/90 border border-slate-800 rounded-lg p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <Cpu className="w-5 h-5 text-cyan-400" />
+          <div className="flex items-start gap-2.5">
+            <Cpu className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
             <div>
               <h3 className="text-sm font-semibold text-slate-100">Gemini Model Configuration</h3>
               <p className="text-xs text-slate-400">
@@ -981,7 +1014,7 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       {/* Workspace Defaults & Security */}
       <section className="bg-slate-900/90 border border-slate-800 rounded-lg p-5 space-y-4">
         <div className="flex items-center gap-2.5">
-          <SlidersHorizontal className="w-5 h-5 text-cyan-400" />
+          <SlidersHorizontal className="w-5 h-5 text-cyan-400 shrink-0" />
           <h3 className="text-sm font-semibold text-slate-100">Workspace Preferences &amp; Security</h3>
         </div>
         <div className="flex items-center justify-between gap-4 py-2 border-b border-slate-800">

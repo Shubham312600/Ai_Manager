@@ -227,6 +227,17 @@ public class GoogleWorkspaceAuthPlugin extends Plugin {
             call.reject("Google Workspace authorization was cancelled by user (code 12501).", "USER_CANCELLED");
             return;
         }
+        if (code == 8 || rawMsg.contains("UNREGISTERED_ON_API_CONSOLE")) {
+            call.reject(
+                "This APK is not registered in Google Cloud Console yet (UNREGISTERED_ON_API_CONSOLE). Open APIs & Services → Credentials → Create Credentials → OAuth client ID → Application type: Android, enter Package name " +
+                pkg +
+                " and SHA-1 " +
+                sha1 +
+                ", then save and retry in 1–2 minutes (no APK rebuild needed).",
+                "UNREGISTERED_ON_API_CONSOLE"
+            );
+            return;
+        }
         if (code == 10 || code == 28444) {
             call.reject(
                 "Android OAuth Client ID not configured in Google Cloud Console (code " +
