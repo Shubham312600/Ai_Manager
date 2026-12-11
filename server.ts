@@ -79,7 +79,6 @@ import {
   getSessionToken,
   importGitHubRepoToWorkspace,
   inspectGitHubRepo,
-  isAllowedRequestOrigin,
   isGitHubOAuthConfigured,
   listUserGitHubRepos,
   OAUTH_NONCE_COOKIE,
@@ -117,13 +116,8 @@ const ALLOWED_CROSS_ORIGINS = new Set(
 );
 
 app.use('/api', (req, res, next) => {
-  const origin = req.headers.origin;
-  const host = req.headers.host;
-  const isSameHost =
-    Boolean(origin && host) &&
-    (origin === `https://${host}` || origin === `http://${host}`);
-
-  if (origin && (isSameHost || ALLOWED_CROSS_ORIGINS.has(origin))) {
+  const origin = normalizeOrigin(req.headers.origin);
+  if (origin && ALLOWED_CROSS_ORIGINS.has(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Vary', 'Origin');
@@ -151,20 +145,16 @@ const publicApiRoutes = new Set([
 
 app.use('/api', (req, res, next) => {
   const apiPath = `${req.baseUrl}${req.path}`;
-  if (publicApiRoutes.has(`${req.method} ${apiPath}`)) {
-    return next();
-  }
-
   const rawOrigin = req.headers.origin;
   const requestOrigin = normalizeOrigin(rawOrigin);
-  const requestHostOrigin = normalizeOrigin(`${req.protocol}://${req.get('host')}`);
-  const originIsTrusted = Boolean(
-    requestOrigin &&
-    (ALLOWED_CROSS_ORIGINS.has(requestOrigin) || requestOrigin === requestHostOrigin),
-  );
+  const originIsTrusted = Boolean(requestOrigin && ALLOWED_CROSS_ORIGINS.has(requestOrigin));
 
   if ((rawOrigin && !originIsTrusted) || (!rawOrigin && !['GET', 'HEAD'].includes(req.method))) {
     return res.status(403).json({ error: 'A trusted request origin is required.' });
+  }
+
+  if (publicApiRoutes.has(`${req.method} ${apiPath}`)) {
+    return next();
   }
 
   const sessionId = typeof req.cookies?.[OAUTH_SESSION_COOKIE] === 'string'
@@ -1061,9 +1051,6 @@ app.get('/api/auth/github/status', async (req, res) => {
 });
 
 app.post('/api/auth/github/logout', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin)) {
-    return res.status(403).json({ error: 'Forbidden origin for session logout.' });
-  }
   const sessionId = typeof req.cookies?.[OAUTH_SESSION_COOKIE] === 'string' ? req.cookies[OAUTH_SESSION_COOKIE] : null;
   deleteSessionToken(sessionId);
   res.clearCookie(OAUTH_SESSION_COOKIE, {
