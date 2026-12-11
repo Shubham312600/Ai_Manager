@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type {
@@ -30,15 +31,53 @@ const BINARY_EXTS = new Set(['.apk', '.dex', '.arsc', '.so', '.bin', '.exe', '.d
 /**
  * Strictly resolves a workspace-relative path and guarantees it stays inside WORKSPACE_ROOT.
  */
-export function resolveSafePath(relativePath: string): string {
+function lstatIfPresent(absolutePath: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(absolutePath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw error;
+  }
+}
+
+function assertNoSymlinkComponents(absolutePath: string, allowFinalSymlink: boolean): void {
+  const rootStat = lstatIfPresent(WORKSPACE_ROOT);
+  if (rootStat?.isSymbolicLink()) {
+    throw new Error('Workspace root cannot be a symbolic link.');
+  }
+
+  const relative = path.relative(WORKSPACE_ROOT, absolutePath);
+  if (!relative) return;
+
+  const components = relative.split(path.sep).filter(Boolean);
+  let current = WORKSPACE_ROOT;
+  for (let index = 0; index < components.length; index += 1) {
+    current = path.join(current, components[index]);
+    const stat = lstatIfPresent(current);
+    const isAllowedFinalLink = allowFinalSymlink && index === components.length - 1;
+    if (stat?.isSymbolicLink() && !isAllowedFinalLink) {
+      throw new Error('Symbolic link traversal is blocked inside the workspace.');
+    }
+  }
+}
+
+/**
+ * Resolves a workspace-relative path and rejects existing symbolic-link components.
+ * The final link may be allowed only for operations that act on the link itself.
+ */
+export function resolveSafePath(
+  relativePath: string,
+  options: { allowFinalSymlink?: boolean } = {},
+): string {
   const cleaned = (relativePath || '').replace(/^\/+/, '').replace(/\\/g, '/');
   const resolved = path.resolve(WORKSPACE_ROOT, cleaned);
   if (resolved !== WORKSPACE_ROOT && !resolved.startsWith(WORKSPACE_ROOT + path.sep)) {
     throw new Error(`Path traversal blocked: "${relativePath}" escapes workspace root.`);
   }
+  assertNoSymlinkComponents(resolved, options.allowFinalSymlink === true);
   return resolved;
 }
-
 export function toRelativeWorkspacePath(absolutePath: string): string {
   const rel = path.relative(WORKSPACE_ROOT, absolutePath).replace(/\\/g, '/');
   return rel === '' ? '/' : rel;
@@ -219,15 +258,20 @@ export async function patchHexBytes(relativePath: string, offset: number, bytes:
 }
 
 export async function getFileProperties(relativePath: string): Promise<FileProperties> {
-  const abs = resolveSafePath(relativePath);
+  const abs = resolveSafePath(relativePath, { allowFinalSymlink: true });
   const stat = await fs.lstat(abs);
   const isDirectory = stat.isDirectory();
+  const isSymlink = stat.isSymbolicLink();
   let sha256 = 'N/A (directory)';
   let md5 = 'N/A (directory)';
   let lineCount: number | undefined;
   let isBinary = false;
 
-  if (!isDirectory && stat.size > 50 * 1024 * 1024) {
+  if (isSymlink) {
+    sha256 = 'N/A (symbolic link)';
+    md5 = 'N/A (symbolic link)';
+    isBinary = true;
+  } else if (!isDirectory && stat.size > 50 * 1024 * 1024) {
     sha256 = 'Skipped (>50 MB)';
     md5 = 'Skipped (>50 MB)';
     isBinary = true;
@@ -251,7 +295,7 @@ export async function getFileProperties(relativePath: string): Promise<FilePrope
     extension: isDirectory ? '' : path.extname(abs).toLowerCase(),
     permissions: formatPermissions(stat.mode, isDirectory),
     isHidden: path.basename(abs).startsWith('.'),
-    isSymlink: stat.isSymbolicLink(),
+    isSymlink,
     mimeCategory: classifyMimeCategory(path.basename(abs), isDirectory),
     sha256,
     md5,
@@ -301,7 +345,7 @@ export async function renameEntry(relativePath: string, newName: string): Promis
   if (!newName || newName.includes('/') || newName.includes('\\') || newName === '.' || newName === '..') {
     throw new Error('Invalid new name');
   }
-  const absOld = resolveSafePath(relativePath);
+  const absOld = resolveSafePath(relativePath, { allowFinalSymlink: true });
   if (absOld === WORKSPACE_ROOT) throw new Error('Cannot rename workspace root');
   const relOld = toRelativeWorkspacePath(absOld);
   if (PROTECTED_ROOT_DIRS.has(relOld)) {
@@ -362,15 +406,16 @@ async function writeRecycleIndex(entries: RecycleBinEntry[]): Promise<void> {
 }
 
 export async function deleteToRecycleBin(relativePath: string, permanent = false): Promise<{ deleted: boolean; recycleEntry?: RecycleBinEntry }> {
-  const abs = resolveSafePath(relativePath);
+  const abs = resolveSafePath(relativePath, { allowFinalSymlink: true });
   if (abs === WORKSPACE_ROOT) throw new Error('Cannot delete workspace root');
   const rel = toRelativeWorkspacePath(abs);
   if (PROTECTED_ROOT_DIRS.has(rel)) {
     throw new Error(`Cannot delete protected workspace directory "${rel}".`);
   }
-  const stat = await fs.stat(abs);
+  const stat = await fs.lstat(abs);
   if (permanent) {
-    await fs.rm(abs, { recursive: true, force: true });
+    if (stat.isSymbolicLink()) await fs.unlink(abs);
+    else await fs.rm(abs, { recursive: true, force: true });
     return { deleted: true };
   }
   const id = `trash_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
@@ -442,7 +487,7 @@ export async function searchWorkspace(
     }
     for (const item of items) {
       if (results.length >= 100) break;
-      if (item.name.startsWith('.') || item.name === 'recycle_bin' || item.name === 'checkpoints' || item.name === 'working_copies' || item.name === 'node_modules') continue;
+      if (item.isSymbolicLink() || item.name.startsWith('.') || item.name === 'recycle_bin' || item.name === 'checkpoints' || item.name === 'working_copies' || item.name === 'node_modules') continue;
       const full = path.join(dir, item.name);
       const rel = toRelativeWorkspacePath(full);
       if (item.name.toLowerCase().includes(lowerQ)) {
@@ -496,6 +541,7 @@ export async function analyzeStorage(): Promise<StorageBreakdown> {
       return;
     }
     for (const item of items) {
+      if (item.isSymbolicLink()) continue;
       const full = path.join(dir, item.name);
       if (item.isDirectory()) {
         folderCount += 1;
@@ -561,13 +607,23 @@ export async function createCheckpoint(projectRelPath: string, label: string, de
   const id = `cp_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
   const snapDir = path.join(CHECKPOINTS_DIR, id);
   await fs.mkdir(snapDir, { recursive: true });
-  await fs.cp(absProject, snapDir, { recursive: true });
+  await fs.cp(absProject, snapDir, {
+    recursive: true,
+    filter: (source) => {
+      try {
+        return !lstatSync(source).isSymbolicLink();
+      } catch {
+        return false;
+      }
+    },
+  });
 
   const files: string[] = [];
   let totalBytes = 0;
   async function collect(dir: string): Promise<void> {
     const items = await fs.readdir(dir, { withFileTypes: true });
     for (const item of items) {
+      if (item.isSymbolicLink()) continue;
       const full = path.join(dir, item.name);
       if (item.isDirectory()) {
         await collect(full);
