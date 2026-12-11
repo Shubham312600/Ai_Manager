@@ -5,6 +5,7 @@ release-artifacts/
 .playwright-cli/
 
 # Environment & secrets
+client_secret*.json
 .env
 .env.local
 .env.*.local
