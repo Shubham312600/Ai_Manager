@@ -134,6 +134,12 @@ export interface RateLimitResult {
 export class UploadRateLimiter {
   private readonly windows = new Map<string, RateWindow>();
 
+  constructor(private readonly maxTrackedKeys = 4096) {
+    if (!Number.isSafeInteger(maxTrackedKeys) || maxTrackedKeys <= 0) {
+      throw new Error('Rate limiter capacity must be a positive safe integer.');
+    }
+  }
+
   consume(
     key: string,
     limit: number,
@@ -144,9 +150,17 @@ export class UploadRateLimiter {
       return { allowed: false, retryAfterMs: windowMs > 0 ? windowMs : 60_000 };
     }
 
-    if (this.windows.size > 256) this.prune(now);
     let window = this.windows.get(key);
-    if (!window || now < window.startedAt || now - window.startedAt >= windowMs) {
+    if (!window) {
+      if (this.windows.size >= this.maxTrackedKeys) {
+        this.prune(now);
+        if (this.windows.size >= this.maxTrackedKeys) {
+          return { allowed: false, retryAfterMs: windowMs };
+        }
+      }
+      window = { startedAt: now, requests: 0 };
+      this.windows.set(key, window);
+    } else if (now < window.startedAt || now - window.startedAt >= windowMs) {
       window = { startedAt: now, requests: 0 };
       this.windows.set(key, window);
     }
