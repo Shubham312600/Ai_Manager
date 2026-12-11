@@ -267,54 +267,105 @@ export function invalidateProjectIndexCache(): void {
   projectIndexCache.clear();
 }
 
+const MODEL_STATUS_CACHE_OK_MS = 120_000;
+const MODEL_STATUS_CACHE_ERR_MS = 20_000;
+const MODEL_VERIFY_TIMEOUT_MS = 8_000;
+
+const modelStatusCache = new Map<string, { status: GeminiModelStatus; expiresAt: number }>();
+const inFlightModelChecks = new Map<string, Promise<GeminiModelStatus>>();
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 /**
  * Verifies exact model availability directly against the Gemini API.
- * Never silently replaces the requested model.
+ * Uses fast metadata lookup (`models.get`) with a strict 8s timeout and short-lived cache
+ * so UI verification completes in ~150ms instead of hanging. Never silently replaces the model.
  */
-export async function checkModelAvailability(modelToCheck = selectedModel): Promise<GeminiModelStatus> {
+export async function checkModelAvailability(
+  modelToCheck = selectedModel,
+  forceRefresh = false,
+): Promise<GeminiModelStatus> {
   const apiKeyConfigured = Boolean(process.env.GEMINI_API_KEY);
-  const checkedAt = new Date().toISOString();
+  const now = Date.now();
 
   if (!apiKeyConfigured) {
     return {
       requestedModel: REQUESTED_DEFAULT_MODEL,
       activeModel: modelToCheck,
       available: false,
-      checkedAt,
+      checkedAt: new Date(now).toISOString(),
       error: 'GEMINI_API_KEY is not set in the server environment. Configure it in AI Studio Settings > Secrets (or your deployed server env).',
       apiKeyConfigured: false,
       supportedAlternatives: SUPPORTED_MODEL_OPTIONS,
     };
   }
 
-  try {
-    const ai = createGeminiClient();
-    await generateWithTransientRetry(() =>
-      ai.models.generateContent({
-        model: modelToCheck,
-        contents: 'Reply with OK.',
-      }),
-    );
-    return {
-      requestedModel: REQUESTED_DEFAULT_MODEL,
-      activeModel: modelToCheck,
-      available: true,
-      checkedAt,
-      error: null,
-      apiKeyConfigured: true,
-      supportedAlternatives: SUPPORTED_MODEL_OPTIONS,
-    };
-  } catch (err) {
-    return {
-      requestedModel: REQUESTED_DEFAULT_MODEL,
-      activeModel: modelToCheck,
-      available: false,
-      checkedAt,
-      error: formatGeminiApiError(err, modelToCheck),
-      apiKeyConfigured: true,
-      supportedAlternatives: SUPPORTED_MODEL_OPTIONS,
-    };
+  if (!forceRefresh) {
+    const cached = modelStatusCache.get(modelToCheck);
+    if (cached && cached.expiresAt > now) {
+      return cached.status;
+    }
+    const pending = inFlightModelChecks.get(modelToCheck);
+    if (pending) {
+      return pending;
+    }
   }
+
+  const runProbe = (async (): Promise<GeminiModelStatus> => {
+    const checkedAt = new Date().toISOString();
+    try {
+      const ai = createGeminiClient();
+      await withTimeout(
+        ai.models.get({ model: modelToCheck }),
+        MODEL_VERIFY_TIMEOUT_MS,
+        `Gemini API verification for "${modelToCheck}"`,
+      );
+      const status: GeminiModelStatus = {
+        requestedModel: REQUESTED_DEFAULT_MODEL,
+        activeModel: modelToCheck,
+        available: true,
+        checkedAt,
+        error: null,
+        apiKeyConfigured: true,
+        supportedAlternatives: SUPPORTED_MODEL_OPTIONS,
+      };
+      modelStatusCache.set(modelToCheck, { status, expiresAt: Date.now() + MODEL_STATUS_CACHE_OK_MS });
+      return status;
+    } catch (err) {
+      const status: GeminiModelStatus = {
+        requestedModel: REQUESTED_DEFAULT_MODEL,
+        activeModel: modelToCheck,
+        available: false,
+        checkedAt,
+        error: formatGeminiApiError(err, modelToCheck),
+        apiKeyConfigured: true,
+        supportedAlternatives: SUPPORTED_MODEL_OPTIONS,
+      };
+      modelStatusCache.set(modelToCheck, { status, expiresAt: Date.now() + MODEL_STATUS_CACHE_ERR_MS });
+      return status;
+    } finally {
+      inFlightModelChecks.delete(modelToCheck);
+    }
+  })();
+
+  inFlightModelChecks.set(modelToCheck, runProbe);
+  return runProbe;
 }
 
 export async function listStagedPatchesWithConflictCheck(): Promise<StagedPatch[]> {

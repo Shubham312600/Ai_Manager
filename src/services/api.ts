@@ -197,6 +197,49 @@ export function isAiStudioPreviewUrl(rawUrl: string): boolean {
   }
 }
 
+const clientGeminiStatusCache = new Map<string, { status: GeminiModelStatus; expiresAt: number }>();
+
+export function clearGeminiStatusCache(): void {
+  clientGeminiStatusCache.clear();
+}
+
+export function normalizeApiBaseUrl(rawUrl: string): string {
+  let cleaned = rawUrl.trim().replace(/\s+/g, '');
+  if (!cleaned) return '';
+
+  // Reject explicit non-HTTP(S) protocols (e.g. ftp://, file://, javascript:)
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(cleaned) && !/^https?:\/\//i.test(cleaned)) {
+    throw new Error('Server URL must use http:// or https://.');
+  }
+  if (/^(javascript|data|file):/i.test(cleaned)) {
+    throw new Error('Server URL must use http:// or https://.');
+  }
+
+  // Auto-prepend scheme when user pastes a bare host like "my-app.run.app" or "192.168.1.5:3000"
+  if (!/^https?:\/\//i.test(cleaned)) {
+    const isLocalHost =
+      /^(localhost|127\.0\.0\.1|0\.0\.0\.0|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+)(:\d+)?(\/|$)/i.test(
+        cleaned,
+      );
+    cleaned = `${isLocalHost ? 'http' : 'https'}://${cleaned}`;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error('Enter a valid server URL (for example https://your-service.run.app), or leave blank for On-Device Mode.');
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Server URL must use http:// or https://.');
+  }
+
+  // Strip accidental /api/... suffix if user pasted an endpoint path instead of base origin
+  const cleanPath = parsed.pathname.replace(/\/api(\/.*)?$/i, '').replace(/\/+$/, '');
+  return `${parsed.origin}${cleanPath}`;
+}
+
 export function getApiBaseUrl(): string {
   try {
     const stored = localStorage.getItem(API_BASE_STORAGE_KEY)?.trim();
@@ -209,21 +252,19 @@ export function getApiBaseUrl(): string {
 }
 
 export function setApiBaseUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim().replace(/\/+$/, '');
-  if (trimmed && !/^https?:\/\/[^/\s]+/i.test(trimmed)) {
-    throw new Error('Enter a valid http:// or https:// server URL, or leave blank for on-device / same-origin mode.');
-  }
+  const normalized = normalizeApiBaseUrl(rawUrl);
   try {
-    if (trimmed) {
-      localStorage.setItem(API_BASE_STORAGE_KEY, trimmed);
+    if (normalized) {
+      localStorage.setItem(API_BASE_STORAGE_KEY, normalized);
     } else {
       localStorage.removeItem(API_BASE_STORAGE_KEY);
     }
   } catch {
     // Ignore storage errors
   }
+  clearGeminiStatusCache();
   workstationMode = 'remote';
-  return trimmed;
+  return normalized;
 }
 
 export function resolveApiUrl(url: string): string {
@@ -347,10 +388,40 @@ export async function parseApiJsonResponse<T>(res: Response): Promise<T> {
   return parsed as T;
 }
 
-async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function fetchWithTimeout(input: string, init?: RequestInit, timeoutMs?: number): Promise<Response> {
+  if (!timeoutMs || timeoutMs <= 0) {
+    return fetch(input, init);
+  }
+  const controller = new AbortController();
+  const externalSignal = init?.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (controller.signal.aborted && !externalSignal?.aborted) {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+async function apiJson<T>(url: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(resolveApiUrl(url), init);
+    res = await fetchWithTimeout(resolveApiUrl(url), init, timeoutMs);
   } catch (err) {
     const base = getApiBaseUrl();
     if (base && isAiStudioPreviewUrl(base)) {
@@ -479,31 +550,52 @@ async function uploadViaChunks<T>(
   }
 }
 
-export async function testRemoteBackendConnection(rawUrl: string): Promise<{ ok: boolean; message: string }> {
-  const trimmed = rawUrl.trim().replace(/\/+$/, '');
-  if (!trimmed) {
-    workstationMode = 'remote';
-    return { ok: true, message: 'Cleared custom server URL. Using same-origin or On-Device Mode.' };
-  }
-  if (isAiStudioPreviewUrl(trimmed)) {
+export async function testRemoteBackendConnection(
+  rawUrl: string,
+): Promise<{ ok: boolean; normalizedUrl: string; message: string }> {
+  let normalized = '';
+  try {
+    normalized = normalizeApiBaseUrl(rawUrl);
+  } catch (err) {
     return {
       ok: false,
+      normalizedUrl: rawUrl.trim(),
+      message: err instanceof Error ? err.message : 'Invalid server URL.',
+    };
+  }
+
+  if (!normalized) {
+    workstationMode = 'remote';
+    return { ok: true, normalizedUrl: '', message: 'Cleared custom server URL. Using same-origin or On-Device Mode.' };
+  }
+  if (isAiStudioPreviewUrl(normalized)) {
+    return {
+      ok: false,
+      normalizedUrl: normalized,
       message:
         'AI Studio preview URLs (ais-pre / ais-dev) require Google browser cookies and cannot be called from an installed Android APK. Clear the URL to use On-Device Mode, or deploy to a public Cloud Run URL.',
     };
   }
   try {
-    const res = await fetch(`${trimmed}/api/overview`);
+    const res = await fetchWithTimeout(`${normalized}/api/overview`, { cache: 'no-store' }, 10_000);
     const data = await parseApiJsonResponse(res);
     if (!isValidOverviewPayload(data)) {
-      return { ok: false, message: 'Server responded, but did not return a valid AI Manager API payload.' };
+      return {
+        ok: false,
+        normalizedUrl: normalized,
+        message: 'Server responded, but did not return a valid AI Manager API payload.',
+      };
     }
     workstationMode = 'remote';
-    return { ok: true, message: `Connected to ${trimmed}` };
+    return { ok: true, normalizedUrl: normalized, message: `Connected to ${normalized}` };
   } catch (err) {
+    const detail = err instanceof Error ? err.message : 'Unable to reach remote server';
     return {
       ok: false,
-      message: err instanceof Error ? err.message : 'Unable to reach remote server. Continuing in On-Device Mode.',
+      normalizedUrl: normalized,
+      message: /timed out/i.test(detail)
+        ? `Connection to ${normalized} timed out after 10s. Verify the server is running and publicly reachable.`
+        : `Could not reach ${normalized}: ${detail}. Staying in On-Device Mode.`,
     };
   }
 }
@@ -527,7 +619,7 @@ export const api = {
         executionHistory: ExecutionResult[];
         activeModel: string;
         apiKeyConfigured: boolean;
-      }>('/api/overview');
+      }>('/api/overview', undefined, 10_000);
       if (!isValidOverviewPayload(data)) {
         throw new ApiBackendUnavailableError();
       }
@@ -1099,14 +1191,42 @@ export const api = {
     ),
 
   // Gemini AI Agent, Audits & Patches (AI inference stays strictly server-side)
-  checkGeminiStatus: (model?: string) =>
-    apiJson<GeminiModelStatus>(model ? `/api/gemini/status?model=${encodeURIComponent(model)}` : '/api/gemini/status'),
-  setGeminiModel: (model: string) =>
-    apiJson<{ activeModel: string }>('/api/gemini/model', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model }),
-    }),
+  checkGeminiStatus: async (model?: string, force = false): Promise<GeminiModelStatus> => {
+    const cacheKey = `${getApiBaseUrl()}|${model || '__default__'}`;
+    if (!force) {
+      const cached = clientGeminiStatusCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.status;
+      }
+    }
+    const qs = new URLSearchParams();
+    if (model) qs.set('model', model);
+    if (force) qs.set('force', 'true');
+    const queryStr = qs.toString();
+    const status = await apiJson<GeminiModelStatus>(
+      queryStr ? `/api/gemini/status?${queryStr}` : '/api/gemini/status',
+      undefined,
+      10_000,
+    );
+    clientGeminiStatusCache.set(cacheKey, {
+      status,
+      expiresAt: Date.now() + (status.available ? 60_000 : 15_000),
+    });
+    return status;
+  },
+  setGeminiModel: async (model: string) => {
+    const res = await apiJson<{ activeModel: string }>(
+      '/api/gemini/model',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model }),
+      },
+      10_000,
+    );
+    clearGeminiStatusCache();
+    return res;
+  },
   chatWithAgent: async (
     prompt: string,
     history: { role: 'user' | 'assistant'; content: string }[],

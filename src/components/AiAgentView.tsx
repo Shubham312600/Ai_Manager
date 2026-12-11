@@ -157,19 +157,39 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
   const [auditing, setAuditing] = useState(false);
   const [audits, setAudits] = useState<ProjectAuditReport[]>([]);
 
+  const checkSeqRef = useRef(0);
+
   const checkModel = useCallback(
-    async (modelOverride?: string, silentOnOffline = false) => {
+    async (modelOverride?: string, silentOnOffline = false, force = false) => {
       if (backendOffline) return;
+      const seq = ++checkSeqRef.current;
       setCheckingModel(true);
       try {
-        const status = await api.checkGeminiStatus(modelOverride);
+        const status = await api.checkGeminiStatus(modelOverride, force);
+        if (seq !== checkSeqRef.current) return;
         setModelStatus(status);
       } catch (err) {
+        if (seq !== checkSeqRef.current) return;
+        const msg = err instanceof Error ? err.message : 'Model verification failed';
+        setModelStatus((prev) => ({
+          requestedModel: prev?.requestedModel ?? 'gemini-3.5-flash-lite',
+          activeModel: modelOverride ?? prev?.activeModel ?? 'gemini-3.5-flash-lite',
+          available: false,
+          checkedAt: new Date().toISOString(),
+          error: msg,
+          apiKeyConfigured: prev?.apiKeyConfigured ?? true,
+          supportedAlternatives: prev?.supportedAlternatives ?? [
+            { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', note: '' },
+            { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', note: '' },
+          ],
+        }));
         if (!silentOnOffline) {
-          onNotify(err instanceof Error ? err.message : 'Model check failed', 'error');
+          onNotify(msg, 'error');
         }
       } finally {
-        setCheckingModel(false);
+        if (seq === checkSeqRef.current) {
+          setCheckingModel(false);
+        }
       }
     },
     [backendOffline, onNotify],
@@ -240,7 +260,7 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
       await api.setGeminiModel(nextModel);
       onModelChanged?.(nextModel);
       onNotify(`Explicitly switched active Gemini model to ${nextModel}`);
-      await checkModel(nextModel);
+      await checkModel(nextModel, false, true);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to switch model', 'error');
     }
@@ -462,7 +482,9 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
                     ? 'Verifying live API...'
                     : modelStatus?.available
                       ? 'Verified Available'
-                      : 'Server Secret Required'}
+                      : modelStatus && !modelStatus.apiKeyConfigured
+                        ? 'Server Secret Required'
+                        : 'Verification Unavailable'}
               </span>
             </p>
             {backendOffline ? (
@@ -505,11 +527,11 @@ export const AiAgentView: React.FC<AiAgentViewProps> = ({
           <button
             type="button"
             disabled={checkingModel || backendOffline}
-            onClick={() => checkModel()}
+            onClick={() => checkModel(undefined, false, true)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-slate-200 hover:border-cyan-500/50 whitespace-nowrap shrink-0 disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${checkingModel ? 'animate-spin' : ''}`} />
-            Verify
+            {checkingModel ? 'Verifying...' : 'Verify'}
           </button>
         </div>
       </div>

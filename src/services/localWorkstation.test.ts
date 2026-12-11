@@ -100,3 +100,14 @@ test('isAiStudioPreviewUrl accurately identifies AI Studio auth-proxied preview 
   assert.equal(isAiStudioPreviewUrl('https://my-public-service-12345.a.run.app'), false);
   assert.equal(isAiStudioPreviewUrl(''), false);
 });
+
+test('normalizeApiBaseUrl normalizes bare hosts, LAN IPs, whitespace, and trailing /api suffixes', async () => {
+  const { normalizeApiBaseUrl } = await import('./api');
+  assert.equal(normalizeApiBaseUrl(''), '');
+  assert.equal(normalizeApiBaseUrl('  my-service-123.a.run.app/  '), 'https://my-service-123.a.run.app');
+  assert.equal(normalizeApiBaseUrl('https://my-service.run.app/api/overview'), 'https://my-service.run.app');
+  assert.equal(normalizeApiBaseUrl('localhost:3000'), 'http://localhost:3000');
+  assert.equal(normalizeApiBaseUrl('192.168.1.42:3000/'), 'http://192.168.1.42:3000');
+  assert.throws(() => normalizeApiBaseUrl('ftp://invalid.host'), /http:\/\/ or https:\/\//i);
+});
+

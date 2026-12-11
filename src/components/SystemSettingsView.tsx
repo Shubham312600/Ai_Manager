@@ -156,6 +156,11 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   const [passwordInput, setPasswordInput] = useState('');
   const [showEmailProviderGuide, setShowEmailProviderGuide] = useState(false);
   const [backendUrlInput, setBackendUrlInput] = useState(() => getApiBaseUrl());
+  const [connectingBackend, setConnectingBackend] = useState(false);
+  const [backendConnectFeedback, setBackendConnectFeedback] = useState<{
+    tone: 'info' | 'success' | 'error';
+    message: string;
+  } | null>(null);
   const [androidSigningInfo, setAndroidSigningInfo] = useState<{ packageName: string; sha1: string } | null>(null);
   const [workspaceConnecting, setWorkspaceConnecting] = useState(false);
 
@@ -166,29 +171,42 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   }, [isNativeApp, mode]);
 
   const checkModelStatus = useCallback(
-    async (modelOverride?: string, silentOnError = false) => {
+    async (modelOverride?: string, silentOnError = false, force = false) => {
       if (backendOffline) {
         setModelStatus(null);
         return;
       }
       setCheckingModel(true);
       try {
-        const res = await api.checkGeminiStatus(modelOverride);
+        const res = await api.checkGeminiStatus(modelOverride, force);
         setModelStatus(res);
       } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to verify Gemini model availability';
+        setModelStatus({
+          requestedModel: 'gemini-3.5-flash-lite',
+          activeModel: modelOverride || activeModel || 'gemini-3.5-flash-lite',
+          available: false,
+          checkedAt: new Date().toISOString(),
+          error: msg,
+          apiKeyConfigured: true,
+          supportedAlternatives: [
+            { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', note: '' },
+            { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', note: '' },
+          ],
+        });
         if (!silentOnError) {
-          onNotify(err instanceof Error ? err.message : 'Failed to verify Gemini model availability', 'error');
+          onNotify(msg, 'error');
         }
       } finally {
         setCheckingModel(false);
       }
     },
-    [backendOffline, onNotify],
+    [activeModel, backendOffline, onNotify],
   );
 
   useEffect(() => {
     if (mode === 'settings' && !backendOffline) {
-      void checkModelStatus(undefined, true);
+      void checkModelStatus(undefined, true, false);
     }
   }, [mode, backendOffline, checkModelStatus]);
 
@@ -249,7 +267,7 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       const res = await api.setGeminiModel(modelId);
       onModelChanged(res.activeModel);
       onNotify(`Active Gemini model set to ${res.activeModel}`);
-      await checkModelStatus(res.activeModel);
+      await checkModelStatus(res.activeModel, false, true);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to switch model', 'error');
     }
@@ -434,28 +452,52 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       )}
 
       <form
+        noValidate
         onSubmit={async (e) => {
           e.preventDefault();
-          try {
-            if (isAiStudioPreviewUrl(backendUrlInput)) {
-              onNotify(
-                'AI Studio preview URLs cannot connect from an Android APK. Clear the URL for On-Device Mode or use a public Cloud Run deployment URL.',
-                'error',
-              );
-              return;
-            }
-            const saved = setApiBaseUrl(backendUrlInput);
-            setBackendUrlInput(saved);
-            if (!saved) {
-              onNotify('Switched to On-Device / same-origin mode');
-              onBackendUrlChanged();
-              return;
-            }
-            const probe = await testRemoteBackendConnection(saved);
-            onNotify(probe.message, probe.ok ? 'info' : 'error');
+          if (connectingBackend) return;
+          const raw = backendUrlInput.trim();
+          if (!raw) {
+            setApiBaseUrl('');
+            setBackendUrlInput('');
+            setBackendConnectFeedback({
+              tone: 'info',
+              message: 'Using On-Device Standalone / same-origin mode.',
+            });
+            onNotify('Switched to On-Device / same-origin mode');
             onBackendUrlChanged();
+            return;
+          }
+          if (isAiStudioPreviewUrl(raw)) {
+            const msg =
+              'AI Studio preview URLs cannot connect from an Android APK. Clear the URL for On-Device Mode or enter a public Cloud Run deployment URL.';
+            setBackendConnectFeedback({ tone: 'error', message: msg });
+            onNotify(msg, 'error');
+            return;
+          }
+
+          setConnectingBackend(true);
+          setBackendConnectFeedback({ tone: 'info', message: 'Testing server connection (10s timeout)...' });
+          try {
+            const probe = await testRemoteBackendConnection(raw);
+            if (probe.normalizedUrl) {
+              setBackendUrlInput(probe.normalizedUrl);
+            }
+            if (probe.ok) {
+              setApiBaseUrl(probe.normalizedUrl);
+              setBackendConnectFeedback({ tone: 'success', message: probe.message });
+              onNotify(probe.message, 'info');
+              onBackendUrlChanged();
+            } else {
+              setBackendConnectFeedback({ tone: 'error', message: probe.message });
+              onNotify(probe.message, 'error');
+            }
           } catch (err) {
-            onNotify(err instanceof Error ? err.message : 'Invalid server URL', 'error');
+            const msg = err instanceof Error ? err.message : 'Invalid server URL';
+            setBackendConnectFeedback({ tone: 'error', message: msg });
+            onNotify(msg, 'error');
+          } finally {
+            setConnectingBackend(false);
           }
         }}
         className="space-y-2.5"
@@ -467,31 +509,66 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
         <div className="flex flex-wrap gap-2">
           <input
             id="apk-backend-url"
-            type="url"
+            type="text"
+            inputMode="url"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             value={backendUrlInput}
-            onChange={(e) => setBackendUrlInput(e.target.value)}
+            onChange={(e) => {
+              setBackendUrlInput(e.target.value);
+              if (backendConnectFeedback) setBackendConnectFeedback(null);
+            }}
             placeholder="Leave blank for On-Device Mode, or enter deployed https:// URL"
             className="flex-1 min-w-[220px] bg-slate-950 border border-slate-700 rounded-md px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
           />
           <button
             type="submit"
-            className="px-3.5 py-2 rounded-md bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 whitespace-nowrap"
+            disabled={connectingBackend}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 whitespace-nowrap disabled:opacity-60"
           >
-            Save &amp; Connect
+            {connectingBackend && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+            {connectingBackend ? 'Connecting...' : 'Save & Connect'}
           </button>
           <button
             type="button"
+            disabled={connectingBackend}
             onClick={() => {
               setApiBaseUrl('');
               setBackendUrlInput('');
+              setBackendConnectFeedback({
+                tone: 'info',
+                message: 'Switched to On-Device Standalone Mode.',
+              });
               onNotify('Using On-Device Standalone Mode');
               onBackendUrlChanged();
             }}
-            className="px-3 py-2 rounded-md border border-slate-700 bg-slate-950 text-xs text-slate-200 hover:bg-slate-800 whitespace-nowrap"
+            className="px-3 py-2 rounded-md border border-slate-700 bg-slate-950 text-xs text-slate-200 hover:bg-slate-800 whitespace-nowrap disabled:opacity-50"
           >
             Use On-Device Mode
           </button>
         </div>
+        {backendConnectFeedback && (
+          <div
+            role="status"
+            className={`rounded-md border px-3 py-2 text-xs flex items-start gap-2 ${
+              backendConnectFeedback.tone === 'success'
+                ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300'
+                : backendConnectFeedback.tone === 'error'
+                  ? 'border-rose-500/40 bg-rose-950/30 text-rose-200'
+                  : 'border-cyan-500/30 bg-cyan-950/20 text-cyan-200'
+            }`}
+          >
+            {backendConnectFeedback.tone === 'success' ? (
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            ) : backendConnectFeedback.tone === 'error' ? (
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            ) : (
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${connectingBackend ? 'animate-spin' : ''}`} />
+            )}
+            <span className="break-words">{backendConnectFeedback.message}</span>
+          </div>
+        )}
       </form>
     </section>
   );
@@ -953,11 +1030,11 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
           <button
             type="button"
             disabled={checkingModel || backendOffline}
-            onClick={() => void checkModelStatus(activeModel)}
+            onClick={() => void checkModelStatus(activeModel, false, true)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-slate-700 bg-slate-950 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${checkingModel ? 'animate-spin' : ''}`} />
-            Verify Model
+            {checkingModel ? 'Verifying...' : 'Verify Model'}
           </button>
         </div>
 

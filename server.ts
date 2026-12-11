@@ -742,7 +742,8 @@ app.get('/api/build/inspect', async (req, res) => {
 app.get('/api/gemini/status', async (req, res) => {
   try {
     const model = req.query.model ? String(req.query.model) : getSelectedModel();
-    const status = await checkModelAvailability(model);
+    const force = String(req.query.force ?? '') === 'true';
+    const status = await checkModelAvailability(model, force);
     res.json(status);
   } catch (err) {
     handleApiError(res, err, 500);
