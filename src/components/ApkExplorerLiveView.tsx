@@ -60,7 +60,9 @@ export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
   onNotify,
 }) => {
   const [activeLayoutIdx, setActiveLayoutIdx] = useState(0);
-  const [panelBTab, setPanelBTab] = useState<'layout' | 'arsc' | 'manifest' | 'smali' | 'pseudo-java' | 'diff'>('layout');
+  const [panelBTab, setPanelBTab] = useState<'layout' | 'arsc' | 'manifest' | 'smali' | 'pseudo-java' | 'files' | 'diff'>(
+    () => (report.layouts.length > 0 ? 'layout' : 'manifest'),
+  );
   const [showSyntaxHighlight, setShowSyntaxHighlight] = useState(false);
 
   // Live editable drafts scoped to current APK report ID
@@ -68,6 +70,19 @@ export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
   const [manifestDraft, setManifestDraft] = useState<string>(report.manifest.rawDecodedXml);
   const [resourceOverrides, setResourceOverrides] = useState<Record<string, string>>({});
   const [arscSearch, setArscSearch] = useState('');
+
+  // Searchable DEX class selector for Smali & Pseudo-Java live code views
+  const [dexClassFilter, setDexClassFilter] = useState('');
+  const [selectedDexClassName, setSelectedDexClassName] = useState<string>('');
+
+  // Live APK archive file browser & on-demand decoded source viewer
+  const [entryFilter, setEntryFilter] = useState('');
+  const [selectedEntryPath, setSelectedEntryPath] = useState<string | null>(null);
+  const [entryViewerState, setEntryViewerState] = useState<{
+    loading: boolean;
+    error: string | null;
+    data: { entryPath: string; size: number; isBinary: boolean; decodedFromAxml: boolean; content: string } | null;
+  }>({ loading: false, error: null, data: null });
 
   // Selection & Tap-to-Code trace
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -81,18 +96,78 @@ export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
 
   useEffect(() => {
     setActiveLayoutIdx(0);
+    setPanelBTab(report.layouts.length > 0 ? 'layout' : 'manifest');
     setLayoutDrafts({});
     setManifestDraft(report.manifest.rawDecodedXml);
     setResourceOverrides({});
     setSelectedNodeId(null);
     setTrace(null);
     setRebuildSummary(null);
+    setDexClassFilter('');
+    setSelectedDexClassName(report.dexFiles[0]?.classes[0]?.className ?? '');
+    setEntryFilter('');
+    setSelectedEntryPath(null);
+    setEntryViewerState({ loading: false, error: null, data: null });
     const initialCache: Record<string, ApkLayoutNode> = {};
     for (const scr of report.layouts) {
       initialCache[scr.layoutFile] = scr.rootNode;
     }
     lastValidTreeRef.current = initialCache;
   }, [report]);
+
+  const allDexClasses = useMemo(
+    () =>
+      report.dexFiles.flatMap((dex) =>
+        dex.classes.map((cls) => ({
+          dexName: dex.name,
+          ...cls,
+        })),
+      ),
+    [report.dexFiles],
+  );
+
+  const filteredDexClasses = useMemo(() => {
+    const q = dexClassFilter.trim().toLowerCase();
+    if (!q) return allDexClasses.slice(0, 250);
+    return allDexClasses
+      .filter((c) => c.className.toLowerCase().includes(q) || c.methods.some((m) => m.name.toLowerCase().includes(q)))
+      .slice(0, 250);
+  }, [allDexClasses, dexClassFilter]);
+
+  const activeDexClass = useMemo(() => {
+    if (selectedDexClassName) {
+      const exact = allDexClasses.find((c) => c.className === selectedDexClassName);
+      if (exact) return exact;
+    }
+    const tracedName = trace?.candidates[0]?.className;
+    if (tracedName) {
+      const traced = allDexClasses.find((c) => c.className === tracedName);
+      if (traced) return traced;
+    }
+    return allDexClasses[0] ?? null;
+  }, [allDexClasses, selectedDexClassName, trace]);
+
+  const filteredApkEntries = useMemo(() => {
+    const q = entryFilter.trim().toLowerCase();
+    const files = report.entries.filter((e) => !e.isDirectory);
+    if (!q) return files.slice(0, 200);
+    return files.filter((e) => e.path.toLowerCase().includes(q)).slice(0, 200);
+  }, [report.entries, entryFilter]);
+
+  const handleOpenApkEntry = async (entryPath: string) => {
+    setSelectedEntryPath(entryPath);
+    setEntryViewerState({ loading: true, error: null, data: null });
+    try {
+      const data = await api.readApkEntry(report.originalPath, entryPath);
+      setEntryViewerState({ loading: false, error: null, data });
+    } catch (err) {
+      setEntryViewerState({
+        loading: false,
+        error: err instanceof Error ? err.message : 'Failed to extract APK entry',
+        data: null,
+      });
+    }
+  };
 
   const activeScreen = report.layouts[activeLayoutIdx] ?? null;
   const activeLayoutXml = activeScreen
@@ -351,10 +426,11 @@ export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
             <div className="flex flex-wrap items-center gap-1 text-[11px]">
               {[
                 { id: 'layout', label: 'Layout XML' },
-                { id: 'arsc', label: 'ARSC Strings' },
                 { id: 'manifest', label: 'Manifest' },
-                { id: 'smali', label: 'Smali' },
+                { id: 'smali', label: `Smali (${allDexClasses.length})` },
                 { id: 'pseudo-java', label: 'Pseudo-Java' },
+                { id: 'arsc', label: 'ARSC Strings' },
+                { id: 'files', label: `APK Files (${report.entries.filter((e) => !e.isDirectory).length})` },
                 { id: 'diff', label: `Diff${activeDiff.added + activeDiff.removed > 0 ? ` (${activeDiff.added + activeDiff.removed})` : ''}` },
               ].map((tab) => (
                 <button
@@ -370,6 +446,41 @@ export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
               ))}
             </div>
           </div>
+
+          {/* Empty Layout XML fallback (Compose, Flutter, Capacitor, or obfuscated res/ paths) */}
+          {panelBTab === 'layout' && !activeScreen && (
+            <div className="flex-1 p-6 flex flex-col items-center justify-center text-center space-y-3 bg-canvas">
+              <p className="text-sm font-medium text-slate-200">
+                No standard <span className="font-mono text-cyan-300">res/layout/*.xml</span> screens found in this APK.
+              </p>
+              <p className="text-xs text-slate-400 max-w-md">
+                Modern Compose, Flutter, Capacitor, React Native, or R8-shrunk APKs store UI logic in DEX classes, Manifest, or <span className="font-mono">assets/</span> / <span className="font-mono">res/</span> entries. Inspect its live code directly below:
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPanelBTab('manifest')}
+                  className="px-3 py-1.5 rounded-lg bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400"
+                >
+                  Open AndroidManifest.xml
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPanelBTab('smali')}
+                  className="px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-xs text-slate-200 hover:border-cyan-500/50"
+                >
+                  Browse DEX / Smali ({allDexClasses.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPanelBTab('files')}
+                  className="px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-xs text-slate-200 hover:border-cyan-500/50"
+                >
+                  Browse All APK Files
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Tab: Live Layout XML Editor */}
           {panelBTab === 'layout' && activeScreen && (
@@ -541,25 +652,111 @@ export const ApkExplorerLiveView: React.FC<ApkExplorerLiveViewProps> = ({
             </div>
           )}
 
-          {/* Tab: Reconstructed Smali / Pseudo-Java */}
+          {/* Tab: Reconstructed Smali / Pseudo-Java with searchable DEX Class Picker */}
           {(panelBTab === 'smali' || panelBTab === 'pseudo-java') && (
             <div className="flex-1 flex flex-col min-h-0">
-              <div className="px-3 py-2 border-b border-slate-800 bg-editor-bar text-[11px] font-mono text-slate-400 flex items-center justify-between gap-2">
-                <span className="truncate">
-                  {panelBTab === 'smali'
-                    ? `Reconstructed Smali · ${trace?.candidates[0]?.className ?? report.dexFiles[0]?.classes[0]?.className ?? 'No DEX class'}`
-                    : 'Reconstructed Pseudo-Java (Structural DEX skeleton, read-only)'}
-                </span>
+              <div className="p-2.5 border-b border-slate-800 bg-editor-bar flex flex-wrap items-center gap-2 text-[11px]">
+                <input
+                  type="text"
+                  aria-label="Filter DEX classes or methods"
+                  value={dexClassFilter}
+                  onChange={(e) => setDexClassFilter(e.target.value)}
+                  placeholder="Search DEX classes or methods..."
+                  className="flex-1 min-w-[140px] px-2.5 py-1 rounded bg-canvas border border-slate-700 text-xs text-slate-200"
+                />
+                <select
+                  aria-label="Select DEX class"
+                  value={activeDexClass?.className ?? ''}
+                  onChange={(e) => setSelectedDexClassName(e.target.value)}
+                  className="max-w-[260px] px-2 py-1 rounded bg-canvas border border-slate-700 text-xs font-mono text-cyan-300 truncate"
+                >
+                  {filteredDexClasses.length === 0 ? (
+                    <option value="">No matching DEX classes</option>
+                  ) : (
+                    filteredDexClasses.map((cls) => (
+                      <option key={`${cls.dexName}:${cls.className}`} value={cls.className}>
+                        {cls.className} ({cls.methods.length}m)
+                      </option>
+                    ))
+                  )}
+                </select>
               </div>
               <pre className="p-3 text-[11px] font-mono text-slate-200 bg-canvas overflow-auto leading-6 flex-1 max-h-[540px]">
                 {panelBTab === 'smali'
-                  ? trace?.candidates[0]?.smaliSnippet ??
-                    report.dexFiles[0]?.classes[0]?.reconstructedSmali ??
-                    'Tap a UI button in the Live Preview to inspect its traced DEX/Smali class.'
-                  : trace?.candidates[0]?.pseudoJavaSnippet ??
-                    report.dexFiles[0]?.classes[0]?.reconstructedPseudoJava ??
-                    'Tap a UI button in the Live Preview to inspect its structural Pseudo-Java class.'}
+                  ? activeDexClass?.reconstructedSmali ??
+                    trace?.candidates[0]?.smaliSnippet ??
+                    'No DEX bytecode classes were found in this APK.'
+                  : activeDexClass?.reconstructedPseudoJava ??
+                    trace?.candidates[0]?.pseudoJavaSnippet ??
+                    'No DEX bytecode classes were found in this APK.'}
               </pre>
+            </div>
+          )}
+
+          {/* Tab: Live APK Files & Decoded Source Browser */}
+          {panelBTab === 'files' && (
+            <div className="flex-1 flex flex-col min-h-0">
+              <div className="p-2.5 border-b border-slate-800 bg-editor-bar flex items-center gap-2">
+                <input
+                  type="text"
+                  aria-label="Filter files inside APK"
+                  value={entryFilter}
+                  onChange={(e) => setEntryFilter(e.target.value)}
+                  placeholder="Filter APK entries (e.g. assets/, res/, AndroidManifest.xml, .js, .xml)..."
+                  className="flex-1 px-2.5 py-1.5 rounded bg-canvas border border-slate-700 text-xs text-slate-200"
+                />
+                <span className="text-[11px] font-mono text-slate-500 shrink-0">
+                  {filteredApkEntries.length} shown
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-12 flex-1 min-h-[460px] max-h-[560px] divide-y md:divide-y-0 md:divide-x divide-slate-800">
+                <div className="md:col-span-5 overflow-y-auto divide-y divide-slate-800/60 bg-panel">
+                  {filteredApkEntries.map((entry) => {
+                    const active = selectedEntryPath === entry.path;
+                    return (
+                      <button
+                        key={entry.path}
+                        type="button"
+                        onClick={() => void handleOpenApkEntry(entry.path)}
+                        className={`w-full px-3 py-2 text-left text-xs transition-colors ${
+                          active ? 'bg-cyan-500/15 text-cyan-200' : 'text-slate-300 hover:bg-elevated/60'
+                        }`}
+                      >
+                        <div className="font-mono text-[11px] truncate">{entry.path}</div>
+                        <div className="font-mono text-[10px] text-slate-500">{formatBytes(entry.size)}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="md:col-span-7 flex flex-col min-h-0 bg-canvas overflow-hidden">
+                  {entryViewerState.loading ? (
+                    <div className="p-4 text-xs text-cyan-300 font-mono">Extracting &amp; decoding {selectedEntryPath}...</div>
+                  ) : entryViewerState.error ? (
+                    <div className="p-4 text-xs text-rose-300 font-mono">{entryViewerState.error}</div>
+                  ) : entryViewerState.data ? (
+                    <>
+                      <div className="px-3 py-2 border-b border-slate-800 bg-editor-bar flex items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+                        <span className="truncate text-cyan-300">{entryViewerState.data.entryPath}</span>
+                        <span className="shrink-0">
+                          {entryViewerState.data.decodedFromAxml
+                            ? 'Decoded AXML'
+                            : entryViewerState.data.isBinary
+                              ? 'Hex Preview'
+                              : 'Source Text'}{' '}
+                          · {formatBytes(entryViewerState.data.size)}
+                        </span>
+                      </div>
+                      <pre className="flex-1 p-3 overflow-auto font-mono text-[11px] text-slate-200 leading-5 whitespace-pre">
+                        {entryViewerState.data.content}
+                      </pre>
+                    </>
+                  ) : (
+                    <div className="p-4 text-xs text-slate-500">
+                      Select any file on the left to extract and inspect its live code (Binary XML files are decoded automatically).
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
           )}
 

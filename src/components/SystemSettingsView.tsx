@@ -43,6 +43,8 @@ interface SystemSettingsViewProps {
   firestoreOnline: boolean;
   backendOffline: boolean;
   driveConnected: boolean;
+  workspaceAuthError?: string | null;
+  onClearWorkspaceAuthError?: () => void;
   activeModel: string;
   dualPaneDefault: boolean;
   themePreference: ThemePreference;
@@ -113,6 +115,8 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   user,
   backendOffline,
   driveConnected,
+  workspaceAuthError,
+  onClearWorkspaceAuthError,
   activeModel,
   dualPaneDefault,
   themePreference,
@@ -814,22 +818,65 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
           )}
         </div>
 
-        {isNativeApp && (
-          <div className="bg-slate-950 border border-slate-800 rounded-md p-3.5 text-xs space-y-2">
-            <div className="font-semibold text-slate-200">
-              One-Time Android OAuth Client Setup (Google Cloud Console)
+        {!driveConnected && workspaceAuthError && (
+          <div
+            role="alert"
+            className="bg-rose-950/50 border border-rose-500/50 rounded-md p-3.5 text-xs text-rose-100 flex items-start justify-between gap-3"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 min-w-0">
+                <div className="font-semibold text-rose-100">Google Workspace Authorization Diagnostic</div>
+                <p className="text-[11px] text-rose-200/95 break-words leading-relaxed">{workspaceAuthError}</p>
+              </div>
             </div>
-            <p className="text-[11px] text-slate-400">
-              If Google Play Services returns code 10, add an <strong>Android</strong> OAuth 2.0 Client ID in project{' '}
-              <span className="font-mono text-cyan-300">{FIREBASE_PROJECT_ID || 'your-project'}</span> under{' '}
-              <strong>APIs &amp; Services → Credentials</strong> using these exact values:
-            </p>
+            {onClearWorkspaceAuthError && (
+              <button
+                type="button"
+                onClick={onClearWorkspaceAuthError}
+                className="px-2 py-1 rounded border border-rose-500/40 text-[11px] text-rose-200 hover:bg-rose-500/20 shrink-0"
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+        )}
+
+        {isNativeApp && (
+          <div className="bg-slate-950 border border-slate-800 rounded-md p-3.5 text-xs space-y-2.5">
+            <div className="font-semibold text-slate-200">
+              One-Time Android OAuth Setup (Google Cloud Console)
+            </div>
+            <ol className="list-decimal list-inside space-y-1 text-[11px] text-slate-400">
+              <li>
+                In project <span className="font-mono text-cyan-300">{FIREBASE_PROJECT_ID || 'your-project'}</span>, open{' '}
+                <strong>APIs &amp; Services → Credentials</strong> and create an <strong>Android</strong> OAuth 2.0 Client ID using the exact Package Name and SHA-1 below.
+              </li>
+              <li>
+                Open <strong>Google Auth Platform (OAuth consent screen) → Audience → Test users</strong> and add the Google email signed in on your phone (if Publishing status is <strong>Testing</strong>, unlisted Google accounts are immediately cancelled by Play Services).
+              </li>
+            </ol>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-              <div className="bg-slate-900 border border-slate-800 rounded p-2">
-                <div className="text-[10px] uppercase tracking-wider text-slate-500">Package Name</div>
-                <div className="font-mono text-[11px] text-slate-200 break-all mt-0.5">
-                  {androidSigningInfo?.packageName || 'com.aimanager.workstation'}
+              <div className="bg-slate-900 border border-slate-800 rounded p-2 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-500">Package Name</div>
+                  <div className="font-mono text-[11px] text-slate-200 break-all mt-0.5">
+                    {androidSigningInfo?.packageName || 'com.aimanager.workstation'}
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const pkg = androidSigningInfo?.packageName || 'com.aimanager.workstation';
+                    navigator.clipboard?.writeText(pkg).then(
+                      () => onNotify('Copied Android Package Name'),
+                      () => onNotify(`Package: ${pkg}`),
+                    );
+                  }}
+                  className="px-2 py-1 rounded border border-slate-700 bg-slate-950 text-[11px] text-slate-200 hover:bg-slate-800 shrink-0"
+                >
+                  Copy
+                </button>
               </div>
               <div className="bg-slate-900 border border-slate-800 rounded p-2 flex items-center justify-between gap-2">
                 <div className="min-w-0">

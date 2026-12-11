@@ -36,24 +36,75 @@ public class GoogleWorkspaceAuthPlugin extends Plugin {
 
     private ActivityResultLauncher<IntentSenderRequest> authIntentLauncher;
     private PluginCall pendingAuthCall;
+    private long authLaunchTimestampMs = 0L;
 
     @Override
     public void load() {
         super.load();
+        if (getActivity() == null) {
+            return;
+        }
         authIntentLauncher = getActivity().registerForActivityResult(
             new ActivityResultContracts.StartIntentSenderForResult(),
             result -> {
                 PluginCall savedCall = pendingAuthCall;
                 pendingAuthCall = null;
+                long elapsedMs = authLaunchTimestampMs > 0L
+                    ? Math.max(0L, System.currentTimeMillis() - authLaunchTimestampMs)
+                    : 0L;
+                authLaunchTimestampMs = 0L;
+
                 if (savedCall == null) {
                     return;
                 }
-                if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
-                    savedCall.reject("Google Workspace authorization was cancelled.", "CANCELLED");
+
+                Intent data = result.getData();
+                if (result.getResultCode() != Activity.RESULT_OK) {
+                    // Inspect intent payload first: Play Services often embeds the real ApiException even when resultCode == RESULT_CANCELED.
+                    if (data != null && getActivity() != null) {
+                        try {
+                            AuthorizationResult authResult = Identity.getAuthorizationClient(getActivity())
+                                .getAuthorizationResultFromIntent(data);
+                            if (authResult != null && authResult.getAccessToken() != null && !authResult.getAccessToken().isEmpty()) {
+                                resolveAuthorizationResult(savedCall, authResult);
+                                return;
+                            }
+                        } catch (ApiException e) {
+                            rejectWithApiError(savedCall, e);
+                            return;
+                        } catch (Exception ignored) {
+                            // Fall through to diagnostic reporting below
+                        }
+                    }
+
+                    if (elapsedMs > 0L && elapsedMs < 1500L) {
+                        String pkg = getContext().getPackageName();
+                        String sha1 = computeSigningSha1();
+                        savedCall.reject(
+                            "Google Play Services closed authorization immediately (" +
+                            elapsedMs +
+                            "ms, resultCode=" +
+                            result.getResultCode() +
+                            "). Verify in Google Cloud Console: (1) Android OAuth 2.0 Client ID exists for package " +
+                            pkg +
+                            " with SHA-1 " +
+                            sha1 +
+                            ", and (2) your phone's Google account is listed under Google Auth Platform → Audience → Test users.",
+                            "AUTO_CANCELLED"
+                        );
+                        return;
+                    }
+
+                    savedCall.reject("Google Workspace authorization was cancelled by user.", "USER_CANCELLED");
                     return;
                 }
+
+                if (data == null) {
+                    savedCall.reject("Google Play Services returned an empty authorization result.", "EMPTY_RESULT");
+                    return;
+                }
+
                 try {
-                    Intent data = result.getData();
                     AuthorizationResult authResult = Identity.getAuthorizationClient(getActivity())
                         .getAuthorizationResultFromIntent(data);
                     resolveAuthorizationResult(savedCall, authResult);
@@ -76,6 +127,10 @@ public class GoogleWorkspaceAuthPlugin extends Plugin {
 
     @PluginMethod
     public void authorizeWorkspace(PluginCall call) {
+        if (getActivity() == null || authIntentLauncher == null) {
+            call.reject("Android Activity is not ready for Google Workspace authorization.", "ACTIVITY_UNAVAILABLE");
+            return;
+        }
         if (pendingAuthCall != null) {
             call.reject("A Google Workspace authorization request is already in progress.", "IN_PROGRESS");
             return;
@@ -120,9 +175,11 @@ public class GoogleWorkspaceAuthPlugin extends Plugin {
                             IntentSenderRequest senderRequest = new IntentSenderRequest.Builder(
                                 pendingIntent.getIntentSender()
                             ).build();
+                            authLaunchTimestampMs = System.currentTimeMillis();
                             authIntentLauncher.launch(senderRequest);
                         } catch (Exception e) {
                             pendingAuthCall = null;
+                            authLaunchTimestampMs = 0L;
                             call.reject("Unable to launch Google consent sheet: " + e.getLocalizedMessage(), "LAUNCH_ERROR");
                         }
                     });
@@ -160,23 +217,57 @@ public class GoogleWorkspaceAuthPlugin extends Plugin {
 
     private void rejectWithApiError(PluginCall call, ApiException e) {
         int code = e.getStatusCode();
+        String pkg = getContext().getPackageName();
         String sha1 = computeSigningSha1();
-        if (code == 10) {
+        String rawMsg = e.getStatusMessage() != null && !e.getStatusMessage().isEmpty()
+            ? e.getStatusMessage()
+            : (e.getLocalizedMessage() != null ? e.getLocalizedMessage() : "Unknown Google Play Services error");
+
+        if (code == 12501) {
+            call.reject("Google Workspace authorization was cancelled by user (code 12501).", "USER_CANCELLED");
+            return;
+        }
+        if (code == 10 || code == 28444) {
             call.reject(
-                "Android OAuth Client ID not configured in Google Cloud Console (code 10). Add an Android OAuth client for package " +
-                getContext().getPackageName() +
+                "Android OAuth Client ID not configured in Google Cloud Console (code " +
+                code +
+                ": " +
+                rawMsg +
+                "). Add an Android OAuth 2.0 client for package " +
+                pkg +
                 " with SHA-1 " +
                 sha1 +
-                ".",
-                "DEVELOPER_ERROR_10"
+                ", and add your phone's Google email under OAuth consent screen → Test users.",
+                "DEVELOPER_ERROR_" + code
             );
             return;
         }
-        if (code == 16 || code == 12501) {
-            call.reject("Google Workspace authorization was cancelled.", "CANCELLED");
+        if (code == 16 || code == 28433) {
+            call.reject(
+                "Google Play Services rejected authorization (code " +
+                code +
+                ": " +
+                rawMsg +
+                "). Verify your Android OAuth 2.0 Client ID (package " +
+                pkg +
+                ", SHA-1 " +
+                sha1 +
+                ") and confirm your phone's Google account is listed under Google Auth Platform → Audience → Test users.",
+                "PLAY_SERVICES_REJECTED_" + code
+            );
             return;
         }
-        call.reject("Google Play Services authorization error (code " + code + "): " + e.getLocalizedMessage(), "API_ERROR_" + code);
+        call.reject(
+            "Google Play Services authorization error (code " +
+            code +
+            ": " +
+            rawMsg +
+            "). Package: " +
+            pkg +
+            " · SHA-1: " +
+            sha1,
+            "API_ERROR_" + code
+        );
     }
 
     @SuppressWarnings("deprecation")

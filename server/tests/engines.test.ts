@@ -31,6 +31,7 @@ import {
   buildStructuredArsc,
   encodeSimpleTreeToAxml,
   listWorkspaceApks,
+  readApkEntryContent,
   repackageAndSignApk,
   traceLayoutElementToCode,
 } from '../services/apkEngine';
@@ -283,6 +284,7 @@ test('apkEngine parses binary AXML/ARSC/DEX, traces UI button to DEX method, and
       'resources.arsc': new Uint8Array(arscBuf),
       'classes.dex': new Uint8Array(dexBuf),
       'res/layout/activity_main.xml': new Uint8Array(layoutBuf),
+      'assets/public/app.js': new TextEncoder().encode('export const hello = "live-code";\n'),
     };
     await fs.writeFile(tempApkAbs, zipSync(apkZip, { level: 6 }));
 
@@ -304,6 +306,14 @@ test('apkEngine parses binary AXML/ARSC/DEX, traces UI button to DEX method, and
     const trace = traceLayoutElementToCode(report.id, mainScreen!.layoutFile, actionBtn!.id);
     assert.equal(trace.candidates[0]?.methodName, 'onActionClicked');
     assert.equal(trace.candidates[0]?.confidence, 'High');
+
+    const decodedManifestEntry = await readApkEntryContent(tempApkRel, 'AndroidManifest.xml');
+    assert.equal(decodedManifestEntry.decodedFromAxml, true);
+    assert.ok(decodedManifestEntry.content.includes('org.testpkg'));
+
+    const assetCodeEntry = await readApkEntryContent(tempApkRel, 'assets/public/app.js');
+    assert.equal(assetCodeEntry.isBinary, false);
+    assert.ok(assetCodeEntry.content.includes('live-code'));
 
     const editedXml = mainScreen!.rawXml.replace('Trigger Action', 'Action Updated');
     const rebuilt = await repackageAndSignApk(

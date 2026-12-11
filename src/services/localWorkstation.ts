@@ -1520,6 +1520,92 @@ export const localWorkstation = {
     return { report };
   },
 
+  async readApkEntry(
+    apkPath: string,
+    entryPath: string,
+  ): Promise<{
+    entryPath: string;
+    size: number;
+    isBinary: boolean;
+    decodedFromAxml: boolean;
+    content: string;
+  }> {
+    const norm = normalizePath(apkPath);
+    const state = loadState();
+    const node = state.nodes[norm];
+    if (!node || node.isDirectory) {
+      throw new Error(`APK not found: "${apkPath}"`);
+    }
+
+    let source: RandomAccessSource;
+    const blob = await getLargeBlob(norm);
+    if (blob) {
+      source = blobToRandomAccessSource(blob);
+    } else if (!node.storedInBlobDb) {
+      source = bufferToRandomAccessSource(localWorkstation.readFileBytes(norm));
+    } else {
+      throw new Error('APK binary handle is no longer cached in browser storage. Please re-import the APK from your device.');
+    }
+
+    const zipEntries = await readZipCentralDirectory(source);
+    const meta = zipEntries.find((e) => e.name === entryPath);
+    if (!meta) throw new Error(`Entry "${entryPath}" not found inside APK.`);
+    if (meta.isDirectory) throw new Error(`"${entryPath}" is a directory.`);
+
+    const bytes = await extractZipEntry(source, meta, 8 * 1024 * 1024);
+    const isAxml = bytes.length >= 8 && bytes[0] === 0x03 && bytes[1] === 0x00 && bytes[2] === 0x08 && bytes[3] === 0x00;
+    if (isAxml) {
+      const decoded = decodeAxmlMinimal(bytes);
+      return {
+        entryPath,
+        size: meta.uncompressedSize,
+        isBinary: false,
+        decodedFromAxml: decoded.sourceKind === 'decoded-axml',
+        content: decoded.xml,
+      };
+    }
+
+    const sample = bytes.subarray(0, Math.min(bytes.length, 4096));
+    const hasNull = sample.includes(0);
+    if (hasNull) {
+      const preview = bytes.subarray(0, Math.min(bytes.length, 2048));
+      const lines: string[] = [];
+      for (let off = 0; off < preview.length; off += 16) {
+        const slice = preview.subarray(off, off + 16);
+        const hex = Array.from(slice)
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join(' ')
+          .padEnd(47, ' ');
+        const ascii = Array.from(slice)
+          .map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.'))
+          .join('');
+        lines.push(`${off.toString(16).padStart(8, '0')}  ${hex}  ${ascii}`);
+      }
+      return {
+        entryPath,
+        size: meta.uncompressedSize,
+        isBinary: true,
+        decodedFromAxml: false,
+        content: lines.join('\n') + (bytes.length > 2048 ? `\n\n... (${meta.uncompressedSize} bytes total)` : ''),
+      };
+    }
+
+    const MAX_TEXT_CHARS = 350_000;
+    const rawText = textDecoder.decode(bytes);
+    const content =
+      rawText.length > MAX_TEXT_CHARS
+        ? `${rawText.slice(0, MAX_TEXT_CHARS)}\n\n/* ... truncated at ${MAX_TEXT_CHARS.toLocaleString()} characters (${meta.uncompressedSize.toLocaleString()} bytes total) */`
+        : rawText;
+
+    return {
+      entryPath,
+      size: meta.uncompressedSize,
+      isBinary: false,
+      decodedFromAxml: false,
+      content,
+    };
+  },
+
   traceApkElement(apkId: string, layoutFile: string, nodeId: string): { trace: TapToCodeTrace } {
     const cached = analyzedLocalApks.get(apkId);
     if (!cached) throw new Error('Analyzed APK session not found. Re-select the APK first.');

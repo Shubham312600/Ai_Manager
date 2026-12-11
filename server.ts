@@ -39,6 +39,7 @@ import {
 import {
   analyzeApkFile,
   listWorkspaceApks,
+  readApkEntryContent,
   repackageAndSignApk,
   traceLayoutElementToCode,
 } from './server/services/apkEngine.ts';
@@ -139,6 +140,30 @@ async function moveUploadedFile(tmpPath: string, destAbs: string): Promise<void>
       await fs.unlink(tmpPath).catch(() => {});
     } else {
       throw err;
+    }
+  }
+}
+
+interface ChunkUploadSession {
+  id: string;
+  tmpPath: string;
+  targetDir: string;
+  safeName: string;
+  totalSize: number;
+  receivedBytes: number;
+  analyzeApk: boolean;
+  createdAt: number;
+}
+
+const activeChunkUploads = new Map<string, ChunkUploadSession>();
+const CHUNK_UPLOAD_TTL_MS = 60 * 60 * 1000;
+
+function pruneExpiredChunkUploads() {
+  const now = Date.now();
+  for (const [id, session] of activeChunkUploads.entries()) {
+    if (now - session.createdAt > CHUNK_UPLOAD_TTL_MS) {
+      activeChunkUploads.delete(id);
+      void fs.unlink(session.tmpPath).catch(() => {});
     }
   }
 }
@@ -330,6 +355,112 @@ app.post('/api/files/upload', upload.single('file'), async (req, res) => {
   }
 });
 
+// Chunked streaming uploads (4 MiB chunks) bypass Cloud Run's 32 MiB single-request body cap for APKs up to 2 GiB
+app.post('/api/uploads/init', async (req, res) => {
+  try {
+    pruneExpiredChunkUploads();
+    const { filename, targetDir, totalSize, analyzeApk } = req.body as {
+      filename?: string;
+      targetDir?: string;
+      totalSize?: number;
+      analyzeApk?: boolean;
+    };
+    const size = Number(totalSize ?? 0);
+    if (!filename || typeof filename !== 'string') {
+      return res.status(400).json({ error: 'filename is required' });
+    }
+    if (!Number.isFinite(size) || size < 0 || size > MAX_UPLOAD_BYTES) {
+      return res.status(413).json({ error: 'File exceeds the 2 GB maximum upload limit.' });
+    }
+    await ensureWorkspaceInitialized();
+    const rawSafe = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_') || 'upload.bin';
+    const safeName = analyzeApk && !/\.(apk|apks|xapk|zip)$/i.test(rawSafe) ? `${rawSafe}.apk` : rawSafe;
+    const resolvedTargetDir = analyzeApk ? 'apks' : String(targetDir ?? 'projects');
+    // Validate destination path upfront before accepting any bytes
+    resolveSafePath(path.posix.join(resolvedTargetDir, safeName));
+
+    const uploadId = `upl_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    fsSync.mkdirSync(UPLOAD_TMP_DIR, { recursive: true });
+    const tmpPath = path.join(UPLOAD_TMP_DIR, `${uploadId}_${safeName}`);
+    await fs.writeFile(tmpPath, Buffer.alloc(0));
+
+    activeChunkUploads.set(uploadId, {
+      id: uploadId,
+      tmpPath,
+      targetDir: resolvedTargetDir,
+      safeName,
+      totalSize: size,
+      receivedBytes: 0,
+      analyzeApk: Boolean(analyzeApk),
+      createdAt: Date.now(),
+    });
+    res.json({ uploadId, chunkSize: 4 * 1024 * 1024 });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post(
+  '/api/uploads/chunk',
+  express.raw({ type: 'application/octet-stream', limit: '10mb' }),
+  async (req, res) => {
+    try {
+      const uploadId = String(req.query.uploadId ?? '');
+      const session = activeChunkUploads.get(uploadId);
+      if (!session) {
+        return res.status(404).json({ error: 'Upload session not found or expired.' });
+      }
+      const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (session.receivedBytes + chunk.length > MAX_UPLOAD_BYTES) {
+        activeChunkUploads.delete(uploadId);
+        await fs.unlink(session.tmpPath).catch(() => {});
+        return res.status(413).json({ error: 'Upload exceeds the 2 GB maximum limit.' });
+      }
+      if (chunk.length > 0) {
+        await fs.appendFile(session.tmpPath, chunk);
+        session.receivedBytes += chunk.length;
+      }
+      res.json({ uploadId, receivedBytes: session.receivedBytes });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  },
+);
+
+app.post('/api/uploads/complete', async (req, res) => {
+  const uploadId = String((req.body as { uploadId?: string })?.uploadId ?? '');
+  const session = activeChunkUploads.get(uploadId);
+  if (!session) {
+    return res.status(404).json({ error: 'Upload session not found or expired.' });
+  }
+  activeChunkUploads.delete(uploadId);
+  try {
+    const destAbs = resolveSafePath(path.posix.join(session.targetDir, session.safeName));
+    await moveUploadedFile(session.tmpPath, destAbs);
+    const rel = toRelativeWorkspacePath(destAbs);
+    const stat = await fs.stat(destAbs);
+    if (session.analyzeApk) {
+      const report = await analyzeApkFile(rel);
+      res.json({ path: rel, size: stat.size, report });
+    } else {
+      res.json({ path: rel, size: stat.size });
+    }
+  } catch (err) {
+    await fs.unlink(session.tmpPath).catch(() => {});
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/uploads/abort', async (req, res) => {
+  const uploadId = String((req.body as { uploadId?: string })?.uploadId ?? '');
+  const session = activeChunkUploads.get(uploadId);
+  if (session) {
+    activeChunkUploads.delete(uploadId);
+    await fs.unlink(session.tmpPath).catch(() => {});
+  }
+  res.json({ ok: true });
+});
+
 app.get('/api/files/download', async (req, res) => {
   try {
     const abs = resolveSafePath(String(req.query.path ?? ''));
@@ -506,6 +637,20 @@ app.post('/api/apk/analyze', async (req, res) => {
     const apkPath = String(req.body.apkPath ?? '');
     const report = await analyzeApkFile(apkPath);
     res.json({ report });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/apk/entry', async (req, res) => {
+  try {
+    const apkPath = String(req.query.apkPath ?? '');
+    const entryPath = String(req.query.entryPath ?? '');
+    if (!apkPath || !entryPath) {
+      return res.status(400).json({ error: 'apkPath and entryPath are required' });
+    }
+    const result = await readApkEntryContent(apkPath, entryPath);
+    res.json(result);
   } catch (err) {
     handleApiError(res, err);
   }

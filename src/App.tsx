@@ -153,6 +153,7 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [firestoreOnline, setFirestoreOnline] = useState(true);
   const [driveToken, setDriveToken] = useState<string | null>(getDriveAccessToken());
+  const [workspaceAuthError, setWorkspaceAuthError] = useState<string | null>(null);
   const [bookmarks, setBookmarks] = useState<UserBookmark[]>(() => {
     try {
       const saved = localStorage.getItem(LOCAL_BOOKMARKS_KEY);
@@ -392,6 +393,7 @@ export default function App() {
       await signOutAccount();
       setUser(null);
       setDriveToken(null);
+      setWorkspaceAuthError(null);
       notify('Signed out of account');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Sign-out failed', 'error');
@@ -399,6 +401,7 @@ export default function App() {
   }, [notify]);
 
   const handleConnectDrive = useCallback(async () => {
+    setWorkspaceAuthError(null);
     try {
       const res = await connectGoogleDrive();
       if (res) {
@@ -406,16 +409,20 @@ export default function App() {
           setUser(res.user);
         }
         setDriveToken(res.accessToken);
+        setWorkspaceAuthError(null);
         notify('Google Workspace (Drive & Gmail) connected for this session');
       }
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Google Workspace authorization failed', 'error');
+      const msg = err instanceof Error ? err.message : 'Google Workspace authorization failed';
+      setWorkspaceAuthError(msg);
+      notify(msg, 'error');
     }
   }, [notify]);
 
   const handleDisconnectDrive = useCallback(() => {
     disconnectGoogleDrive();
     setDriveToken(null);
+    setWorkspaceAuthError(null);
     notify('Disconnected Google Drive session');
   }, [notify]);
 
@@ -643,7 +650,7 @@ export default function App() {
                 setActiveArchivePath(p);
                 navigate('archive');
               }}
-              onOpenInApk={(p) => handleOpenInApk(p, 'workshop')}
+              onOpenInApk={(p, mode) => handleOpenInApk(p, mode ?? 'workshop')}
               onWorkspaceMutated={() => void refreshOverview()}
               onNotify={notify}
             />
@@ -730,6 +737,8 @@ export default function App() {
               firestoreOnline={firestoreOnline}
               backendOffline={backendOffline}
               driveConnected={Boolean(driveToken)}
+              workspaceAuthError={workspaceAuthError}
+              onClearWorkspaceAuthError={() => setWorkspaceAuthError(null)}
               activeModel={overview?.activeModel || 'gemini-3.5-flash-lite'}
               dualPaneDefault={dualPaneDefault}
               themePreference={themePreference}

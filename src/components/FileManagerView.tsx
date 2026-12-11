@@ -31,7 +31,7 @@ interface FileManagerViewProps {
   onOpenInCodeStudio: (path: string) => void;
   onOpenInHex: (path: string) => void;
   onOpenInArchive: (path: string) => void;
-  onOpenInApk: (path: string) => void;
+  onOpenInApk: (path: string, mode?: 'workshop' | 'explorer') => void;
   onWorkspaceMutated?: () => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
@@ -97,6 +97,17 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
   const [searchResults, setSearchResults] = useState<
     { path: string; name: string; isDirectory: boolean; matchLine?: number; snippet?: string }[] | null
   >(null);
+
+  const leftUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const rightUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [uploadState, setUploadState] = useState<{
+    side: 'left' | 'right';
+    fileName: string;
+    loaded: number;
+    total: number;
+    percent: number;
+  } | null>(null);
+  const [recentUploadedApk, setRecentUploadedApk] = useState<{ path: string; name: string } | null>(null);
 
   useEffect(() => {
     setDualPane(initialDualPane);
@@ -244,13 +255,28 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
 
   const handleUpload = async (side: 'left' | 'right', file: File) => {
     const pane = paneRef.current[side];
+    const targetDir = pane.path === '/' ? '' : pane.path;
+    setUploadState({ side, fileName: file.name, loaded: 0, total: file.size, percent: 0 });
     try {
-      const res = await api.uploadFile(file, pane.path === '/' ? '' : pane.path);
+      const res = await api.uploadFile(file, targetDir, (progress) => {
+        setUploadState({
+          side,
+          fileName: file.name,
+          loaded: progress.loaded,
+          total: progress.total,
+          percent: progress.percent,
+        });
+      });
       onNotify(`Uploaded ${file.name} (${formatBytes(res.size)})`);
-      loadPane(side);
+      if (/\.(apk|apks|xapk)$/i.test(file.name)) {
+        setRecentUploadedApk({ path: res.path, name: file.name });
+      }
+      await loadPane(side);
       onWorkspaceMutated?.();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Upload failed', 'error');
+    } finally {
+      setUploadState(null);
     }
   };
 
@@ -325,21 +351,31 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
             >
               <FolderPlus className="w-4 h-4" />
             </button>
-            <label
-              className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-cyan-300 cursor-pointer"
-              title="Upload file to folder"
+            <input
+              ref={side === 'left' ? leftUploadInputRef : rightUploadInputRef}
+              type="file"
+              aria-label={`Choose file to upload to ${side} pane`}
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleUpload(side, f);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              aria-label={`Upload file or APK to ${side} pane`}
+              disabled={Boolean(uploadState)}
+              onClick={(e) => {
+                e.stopPropagation();
+                (side === 'left' ? leftUploadInputRef : rightUploadInputRef).current?.click();
+              }}
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-cyan-300 bg-cyan-500/10 border border-cyan-500/30 hover:bg-cyan-500/20 disabled:opacity-50"
+              title="Upload file or APK (up to 2 GB)"
             >
-              <Upload className="w-4 h-4" />
-              <input
-                type="file"
-                className="sr-only"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) handleUpload(side, f);
-                  e.target.value = '';
-                }}
-              />
-            </label>
+              <Upload className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Upload</span>
+            </button>
             <button
               type="button"
               aria-label={`Bookmark ${pane.path}`}
@@ -405,6 +441,24 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
           </button>
         </div>
 
+        {/* Live Chunked Upload Progress Bar */}
+        {uploadState && uploadState.side === side && (
+          <div className="px-4 py-2.5 border-b border-cyan-500/30 bg-cyan-500/10 space-y-1.5 text-xs">
+            <div className="flex items-center justify-between gap-2 font-mono text-cyan-200">
+              <span className="truncate">Uploading {uploadState.fileName}...</span>
+              <span className="shrink-0">
+                {uploadState.percent}% ({formatBytes(uploadState.loaded)} / {formatBytes(uploadState.total)})
+              </span>
+            </div>
+            <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+              <div
+                className="h-full bg-cyan-400 transition-all duration-150"
+                style={{ width: `${Math.max(4, uploadState.percent)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {/* File Rows */}
         <div className="flex-1 overflow-y-auto divide-y divide-slate-800/60">
           {pane.parentPath !== null && (
@@ -420,7 +474,25 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
           {pane.loading ? (
             <div className="p-6 text-xs text-slate-500">Loading directory...</div>
           ) : pane.entries.length === 0 ? (
-            <div className="p-6 text-xs text-slate-500">Empty directory.</div>
+            <div className="p-8 text-center space-y-3">
+              <p className="text-xs text-slate-500">
+                {pane.path === 'apks'
+                  ? 'No APKs uploaded yet. Upload any Android .apk / .apks / .xapk (up to 2 GB) to inspect its live code.'
+                  : 'Empty directory.'}
+              </p>
+              <button
+                type="button"
+                disabled={Boolean(uploadState)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  (side === 'left' ? leftUploadInputRef : rightUploadInputRef).current?.click();
+                }}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 disabled:opacity-50"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {pane.path === 'apks' ? 'Upload APK (up to 2 GB)' : 'Upload File or APK'}
+              </button>
+            </div>
           ) : (
             pane.entries.map((entry) => {
               const selected = pane.selectedPath === entry.path;
@@ -464,6 +536,18 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
                     </div>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
+                    {entry.mimeCategory === 'apk' && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenInApk(entry.path, 'explorer');
+                        }}
+                        className="px-2.5 py-1 rounded text-[11px] font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 whitespace-nowrap"
+                      >
+                        Live Code
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={(e) => {
@@ -632,6 +716,41 @@ export const FileManagerView: React.FC<FileManagerViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Uploaded APK Quick Live Code Banner */}
+      {recentUploadedApk && (
+        <div className="bg-emerald-950/30 border border-emerald-500/40 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Package className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span className="text-slate-100 truncate">
+              Uploaded <strong className="font-mono text-emerald-300">{recentUploadedApk.name}</strong> — ready for live reverse engineering.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onOpenInApk(recentUploadedApk.path, 'explorer')}
+              className="px-3 py-1.5 rounded-lg bg-cyan-500 text-slate-950 font-semibold hover:bg-cyan-400 whitespace-nowrap"
+            >
+              Open Live Code
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenInApk(recentUploadedApk.path, 'workshop')}
+              className="px-3 py-1.5 rounded-lg bg-elevated border border-slate-700 text-slate-200 hover:border-cyan-500/50 whitespace-nowrap"
+            >
+              APK Workshop
+            </button>
+            <button
+              type="button"
+              onClick={() => setRecentUploadedApk(null)}
+              className="px-2 py-1 text-slate-400 hover:text-slate-200"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Bookmarks Strip */}
       {bookmarks.length > 0 && (

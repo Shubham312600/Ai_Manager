@@ -892,7 +892,7 @@ export async function listWorkspaceApks(): Promise<{ path: string; name: string;
         const full = path.join(dir, item.name);
         if (item.isDirectory()) {
           await scanDir(full, filterPrefix);
-        } else if (item.name.toLowerCase().endsWith('.apk') && (!filterPrefix || filterPrefix(item.name))) {
+        } else if (/\.(apk|apks|xapk)$/i.test(item.name) && (!filterPrefix || filterPrefix(item.name))) {
           const st = await fs.stat(full);
           apks.push({
             path: toRelativeWorkspacePath(full),
@@ -1139,6 +1139,108 @@ export async function analyzeApkFile(relativeApkPath: string): Promise<ApkAnalys
 
 export function getCachedApkReport(apkId: string): ApkAnalysisReport | undefined {
   return analyzedApks.get(apkId);
+}
+
+export async function readApkEntryContent(
+  relativeApkPath: string,
+  entryPath: string,
+): Promise<{
+  entryPath: string;
+  size: number;
+  isBinary: boolean;
+  decodedFromAxml: boolean;
+  content: string;
+}> {
+  const absPath = resolveSafePath(relativeApkPath);
+  const stat = await fs.stat(absPath);
+  const fh = await fs.open(absPath, 'r');
+  try {
+    const source: RandomAccessSource = {
+      size: stat.size,
+      async readRange(offset: number, length: number): Promise<Uint8Array> {
+        const safeLen = Math.max(0, Math.min(length, stat.size - offset));
+        const buf = Buffer.allocUnsafe(safeLen);
+        let totalRead = 0;
+        while (totalRead < safeLen) {
+          const { bytesRead } = await fh.read(buf, totalRead, safeLen - totalRead, offset + totalRead);
+          if (bytesRead === 0) break;
+          totalRead += bytesRead;
+        }
+        return totalRead === safeLen ? buf : buf.subarray(0, totalRead);
+      },
+    };
+
+    const zipEntries = await readZipCentralDirectory(source);
+    const meta = zipEntries.find((e) => e.name === entryPath);
+    if (!meta) {
+      throw new Error(`Entry "${entryPath}" not found inside APK.`);
+    }
+    if (meta.isDirectory) {
+      throw new Error(`"${entryPath}" is a directory.`);
+    }
+
+    const bytes = await extractZipEntry(source, meta, 8 * 1024 * 1024);
+    const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+    if (isBinaryAxml(buf)) {
+      const resourceLookup = new Map<string, string>();
+      const cached = Array.from(analyzedApks.values()).find((r) => r.originalPath === toRelativeWorkspacePath(absPath));
+      if (cached) {
+        for (const r of cached.resources) {
+          resourceLookup.set(r.idHex.toLowerCase(), `@${r.type}/${r.name}`);
+        }
+      }
+      return {
+        entryPath,
+        size: meta.uncompressedSize,
+        isBinary: false,
+        decodedFromAxml: true,
+        content: decodeBinaryAxml(buf, resourceLookup),
+      };
+    }
+
+    const sample = buf.subarray(0, Math.min(buf.length, 4096));
+    const hasNull = sample.includes(0);
+    if (hasNull) {
+      const preview = buf.subarray(0, Math.min(buf.length, 2048));
+      const lines: string[] = [];
+      for (let off = 0; off < preview.length; off += 16) {
+        const slice = preview.subarray(off, off + 16);
+        const hex = Array.from(slice)
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join(' ')
+          .padEnd(47, ' ');
+        const ascii = Array.from(slice)
+          .map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.'))
+          .join('');
+        lines.push(`${off.toString(16).padStart(8, '0')}  ${hex}  ${ascii}`);
+      }
+      return {
+        entryPath,
+        size: meta.uncompressedSize,
+        isBinary: true,
+        decodedFromAxml: false,
+        content: lines.join('\n') + (buf.length > 2048 ? `\n\n... (${meta.uncompressedSize} bytes total)` : ''),
+      };
+    }
+
+    const MAX_TEXT_CHARS = 350_000;
+    const rawText = buf.toString('utf8');
+    const content =
+      rawText.length > MAX_TEXT_CHARS
+        ? `${rawText.slice(0, MAX_TEXT_CHARS)}\n\n/* ... truncated at ${MAX_TEXT_CHARS.toLocaleString()} characters (${meta.uncompressedSize.toLocaleString()} bytes total) */`
+        : rawText;
+
+    return {
+      entryPath,
+      size: meta.uncompressedSize,
+      isBinary: false,
+      decodedFromAxml: false,
+      content,
+    };
+  } finally {
+    await fh.close();
+  }
 }
 
 // ============================================================================

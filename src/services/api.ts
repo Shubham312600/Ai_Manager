@@ -171,6 +171,72 @@ async function withLocalFallback<T>(remoteCall: () => Promise<T>, localCall: () 
   }
 }
 
+export interface UploadProgressInfo {
+  loaded: number;
+  total: number;
+  percent: number;
+}
+
+const MAX_UPLOAD_SIZE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+const CHUNK_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024; // 4 MiB (always stays safely under Cloud Run's 32 MiB limit)
+
+async function uploadViaChunks<T>(
+  file: File,
+  opts: { targetDir?: string; analyzeApk?: boolean; onProgress?: (progress: UploadProgressInfo) => void },
+): Promise<T> {
+  if (file.size > MAX_UPLOAD_SIZE_BYTES) {
+    throw new Error('File exceeds the 2 GB maximum upload limit.');
+  }
+  const init = await apiJson<{ uploadId: string; chunkSize: number }>('/api/uploads/init', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filename: file.name,
+      targetDir: opts.targetDir ?? 'projects',
+      totalSize: file.size,
+      analyzeApk: Boolean(opts.analyzeApk),
+    }),
+  });
+
+  const chunkSize = Math.max(512 * 1024, Math.min(init.chunkSize || CHUNK_UPLOAD_THRESHOLD_BYTES, 8 * 1024 * 1024));
+  let offset = 0;
+
+  try {
+    while (offset < file.size) {
+      const end = Math.min(file.size, offset + chunkSize);
+      const slice = file.slice(offset, end);
+      const buf = await slice.arrayBuffer();
+      await apiJson<{ uploadId: string; receivedBytes: number }>(
+        `/api/uploads/chunk?uploadId=${encodeURIComponent(init.uploadId)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: buf,
+        },
+      );
+      offset = end;
+      opts.onProgress?.({
+        loaded: offset,
+        total: file.size,
+        percent: file.size > 0 ? Math.min(100, Math.round((offset / file.size) * 100)) : 100,
+      });
+    }
+
+    return await apiJson<T>('/api/uploads/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uploadId: init.uploadId }),
+    });
+  } catch (err) {
+    void apiJson('/api/uploads/abort', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uploadId: init.uploadId }),
+    }).catch(() => {});
+    throw err;
+  }
+}
+
 export async function testRemoteBackendConnection(rawUrl: string): Promise<{ ok: boolean; message: string }> {
   const trimmed = rawUrl.trim().replace(/\/+$/, '');
   if (!trimmed) {
@@ -361,15 +427,31 @@ export const api = {
       () => localWorkstation.compareFiles(leftPath, rightPath),
     ),
 
-  uploadFile: async (file: File, targetDir = 'projects') =>
+  uploadFile: async (file: File, targetDir = 'projects', onProgress?: (progress: UploadProgressInfo) => void) =>
     withLocalFallback(
-      () => {
+      async () => {
+        if (file.size > MAX_UPLOAD_SIZE_BYTES) {
+          throw new Error('File exceeds the 2 GB maximum upload limit.');
+        }
+        if (file.size > CHUNK_UPLOAD_THRESHOLD_BYTES || /\.(apk|apks|xapk)$/i.test(file.name)) {
+          return uploadViaChunks<{ path: string; size: number }>(file, {
+            targetDir,
+            analyzeApk: false,
+            onProgress,
+          });
+        }
         const form = new FormData();
         form.append('file', file);
         form.append('targetDir', targetDir);
-        return apiJson<{ path: string; size: number }>('/api/files/upload', { method: 'POST', body: form });
+        const res = await apiJson<{ path: string; size: number }>('/api/files/upload', { method: 'POST', body: form });
+        onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+        return res;
       },
-      () => localWorkstation.uploadFile(file, targetDir),
+      async () => {
+        const res = await localWorkstation.uploadFile(file, targetDir);
+        onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+        return res;
+      },
     ),
 
   listRecycleBin: () =>
@@ -474,14 +556,23 @@ export const api = {
       () => apiJson<{ apks: { path: string; name: string; size: number; modifiedAt: string }[] }>('/api/apk/list'),
       () => localWorkstation.listApks(),
     ),
-  uploadApk: async (file: File) =>
+  uploadApk: async (file: File, onProgress?: (progress: UploadProgressInfo) => void) =>
     withLocalFallback(
-      () => {
-        const form = new FormData();
-        form.append('apk', file);
-        return apiJson<{ path: string; report: ApkAnalysisReport }>('/api/apk/upload', { method: 'POST', body: form });
+      async () => {
+        if (file.size > MAX_UPLOAD_SIZE_BYTES) {
+          throw new Error('APK exceeds the 2 GB maximum upload limit.');
+        }
+        return uploadViaChunks<{ path: string; report: ApkAnalysisReport }>(file, {
+          targetDir: 'apks',
+          analyzeApk: true,
+          onProgress,
+        });
       },
-      () => localWorkstation.uploadApk(file),
+      async () => {
+        const res = await localWorkstation.uploadApk(file);
+        onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+        return res;
+      },
     ),
   analyzeApk: (apkPath: string) =>
     withLocalFallback(
@@ -492,6 +583,18 @@ export const api = {
           body: JSON.stringify({ apkPath }),
         }),
       () => localWorkstation.analyzeApk(apkPath),
+    ),
+  readApkEntry: (apkPath: string, entryPath: string) =>
+    withLocalFallback(
+      () =>
+        apiJson<{
+          entryPath: string;
+          size: number;
+          isBinary: boolean;
+          decodedFromAxml: boolean;
+          content: string;
+        }>(`/api/apk/entry?apkPath=${encodeURIComponent(apkPath)}&entryPath=${encodeURIComponent(entryPath)}`),
+      () => localWorkstation.readApkEntry(apkPath, entryPath),
     ),
   traceApkElement: (apkId: string, layoutFile: string, nodeId: string) =>
     withLocalFallback(

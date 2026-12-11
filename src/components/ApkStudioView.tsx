@@ -98,9 +98,17 @@ export const ApkStudioView: React.FC<ApkStudioViewProps> = ({
       return;
     }
     setLoading(true);
-    setUploadStatus(`Importing & indexing ${file.name} (${formatBytes(file.size)})...`);
+    setUploadStatus(`Uploading ${file.name} (0% — ${formatBytes(file.size)})...`);
     try {
-      const res = await api.uploadApk(file);
+      const res = await api.uploadApk(file, (progress) => {
+        if (progress.percent < 100) {
+          setUploadStatus(
+            `Uploading ${file.name} — ${progress.percent}% (${formatBytes(progress.loaded)} / ${formatBytes(progress.total)})...`,
+          );
+        } else {
+          setUploadStatus(`Analyzing binary AXML, ARSC & DEX tables in ${file.name}...`);
+        }
+      });
       setReport(res.report);
       await loadApks();
       onWorkspaceMutated?.();
